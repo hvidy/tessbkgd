@@ -215,6 +215,7 @@ def test_exclusion_radius_bleed_buffer_fallback_and_target_corr_warning() -> Non
             flux_err=np.full_like(u_algol, 0.3),
             pixel_quality=pq_algol,
             exclusion_radius=10.0,
+            halo_aware=False,  # narrow stamp: the halo covers every pixel
             return_diagnostics=True,
         )
     assert np.isfinite(diag_algol.target_flux_corr)

@@ -31,6 +31,7 @@ from ._contract import (
     read_smear_err,
     write_tessbkgd_provenance,
 )
+from .halo import HaloFit
 from .masking import (
     DEFAULT_EXCLUSION_RADIUS,
     OrderSpec,
@@ -42,6 +43,11 @@ from .solver import (
     reconstruct_background_chunked,
     reconstruct_chol_var_slice,
     solve_chebyshev_background,
+)
+from .temporal import (
+    STRAYLIGHT_QUALITY_BITS,
+    TemporalPriorResult,
+    smooth_coefficients,
 )
 
 _CANONICAL_RATE_UNITS = (
@@ -92,6 +98,15 @@ class BackgroundConfig:
     max_source_radius: float | None = None
     allow_downgrade: bool = True
     verbose: bool = False
+    # Halo-aware sky selection: a pixel is sky only where the fitted halo is below
+    # eps_sky x sky.  ``exclusion_radius`` stays the minimum radius.
+    halo_aware: bool = True
+    eps_sky: float = 0.1
+    # Matern-3/2 smoothing of the per-cadence coefficients in time.
+    temporal_prior: bool = True
+    # Supply the sky (e/s per pixel, and its uncertainty) instead of fitting it.
+    sky_level: float | None = None
+    sky_level_err: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -115,6 +130,11 @@ class BackgroundDiagnostics:
     target_flux_corr: float = float("nan")
     dark_median_image: np.ndarray | None = None
     smear_chol: np.ndarray | None = None
+    halo: HaloFit | None = None
+    temporal: TemporalPriorResult | None = None
+    coeffs_raw: np.ndarray | None = None  # per-cadence fit, before temporal smoothing
+    order_cap_note: str | None = None
+    sky_level: float | None = None
 
     def plot(self, tpf: Any, **kwargs: Any) -> Any:
         """Render the 4-panel diagnostic figure via ``plot_diagnostics``."""
@@ -423,23 +443,73 @@ def _resolve_options(
     cfg: BackgroundConfig | None, *, order: OrderSpec, exclusion_radius: float | None,
     source_mag_limit: float | None, max_source_radius: float | None,
     allow_downgrade: bool | None, verbose: bool | None,
+    halo_aware: bool | None = None, eps_sky: float | None = None,
+    temporal_prior: bool | None = None, sky_level: float | None = None,
+    sky_level_err: float | None = None,
 ) -> BackgroundConfig:
     b = cfg if cfg is not None else BackgroundConfig()
     er = b.exclusion_radius if exclusion_radius is None else exclusion_radius
     ml = b.source_mag_limit if source_mag_limit is None else source_mag_limit
     mr = b.max_source_radius if max_source_radius is None else max_source_radius
     ad = b.allow_downgrade if allow_downgrade is None else allow_downgrade
+    eps = b.eps_sky if eps_sky is None else eps_sky
+    if not (np.isfinite(eps) and eps > 0.0):
+        raise ValueError(f"eps_sky must be finite and > 0, got {eps!r}.")
     return BackgroundConfig(
         order=b.order if order is None else order,
         exclusion_radius=er, source_mag_limit=ml, max_source_radius=mr,
         allow_downgrade=ad, verbose=b.verbose if verbose is None else verbose,
+        halo_aware=b.halo_aware if halo_aware is None else halo_aware, eps_sky=eps,
+        temporal_prior=(
+            b.temporal_prior if temporal_prior is None else temporal_prior
+        ),
+        sky_level=b.sky_level if sky_level is None else sky_level,
+        sky_level_err=b.sky_level_err if sky_level_err is None else sky_level_err,
     )
+
+
+def _fixed_sky_result(
+    shape: tuple[int, int, int], cfg: BackgroundConfig, was_sub: bool
+) -> BackgroundDiagnostics:
+    """Diagnostics for a user-supplied constant sky: one pedestal, no fitting."""
+    n_cad, ny, nx = shape
+    level, err = float(cfg.sky_level or 0.0), float(cfg.sky_level_err)
+    if not (np.isfinite(level) and np.isfinite(err) and err >= 0.0):
+        raise ValueError(f"Invalid sky_level={cfg.sky_level!r} / err={err!r}.")
+    none = np.zeros((ny, nx), dtype=bool)
+    return BackgroundDiagnostics(
+        bkg_mask=none, source_mask=none.copy(), exclusion_mask=none.copy(),
+        requested_order=(0, 0), effective_order=(0, 0), condition_number=1.0,
+        bkg_basis=np.ones((1, ny, nx)),
+        coeffs=np.full((n_cad, 1), level),
+        bkg_chol=np.full((n_cad, 1, 1), err),
+        tau_scale=np.full(n_cad, np.nan), n_valid_pixels=np.zeros(n_cad, np.int32),
+        n_tukey_inliers=np.zeros(n_cad, np.int32),
+        used_huber_fallback=np.zeros(n_cad, dtype=bool),
+        was_bkg_subtracted=was_sub, sky_level=level,
+    )
+
+
+def _temporal_inputs(
+    time: np.ndarray | None, quality: np.ndarray | None, gidx: np.ndarray, n_cad: int
+) -> tuple[np.ndarray | None, np.ndarray, np.ndarray]:
+    """Time stamps, measurement-eligible cadences, and stray-light cadences."""
+    usable = np.zeros(n_cad, dtype=bool)
+    usable[gidx] = True
+    flagged = np.zeros(n_cad, dtype=bool)
+    if quality is not None:
+        q = np.asarray(quality)
+        if q.shape == (n_cad,):
+            flagged = (q.astype(np.int64) & STRAYLIGHT_QUALITY_BITS) != 0
+    tt = None if time is None else np.asarray(time, dtype=np.float64)
+    return tt, usable, flagged
 
 
 def _solve_and_diagnose(
     u_bg: np.ndarray, sig_bg: np.ndarray | None, mres: Any,
     smear_raw: np.ndarray | None, u_fn: Any, gidx: np.ndarray,
     pq: np.ndarray | None, cfg: BackgroundConfig, was_sub: bool,
+    time: np.ndarray | None = None, quality: np.ndarray | None = None,
 ) -> BackgroundDiagnostics:
     ny, nx = mres.mask.shape
     phi_f, phi_bg, _ = equilibrate_chebyshev_basis(
@@ -455,16 +525,43 @@ def _solve_and_diagnose(
         u_bg, phi_bg, sigma_u_bg=sig_bg, chunk_size=_IO_CHUNK,
         smear_err=smear_raw, phi_full=phi_f, bkg_mask=mres.mask,
     )
+    coeffs, bkg_chol, smear_chol = sol.coeffs, sol.bkg_chol, sol.smear_chol
+    temporal = None
+    if cfg.temporal_prior:
+        t_arr, usable, flagged = _temporal_inputs(time, quality, gidx, coeffs.shape[0])
+        temporal = smooth_coefficients(
+            coeffs, bkg_chol, t_arr, smear_chol=smear_chol, usable=usable,
+            flagged=flagged,
+        )
+        if temporal.applied:
+            # The smoother's covariance already contains the column-smear
+            # noise (it was part of each measurement), so it is not added twice.
+            coeffs, bkg_chol = temporal.coeffs, temporal.chol
+            smear_chol = None
+            if cfg.verbose:
+                print(
+                    f"Temporal prior: {temporal.n_fit} cadences, "
+                    f"{int(temporal.gated.sum())} gated, "
+                    f"{int(temporal.flagged.sum())} stray-light kept per-cadence."
+                )
     r_c = _compute_target_flux_corr(
-        u_fn, gidx, sol.coeffs, sol.bkg_chol, sol.smear_chol,
+        u_fn, gidx, coeffs, bkg_chol, smear_chol,
         phi_f, mres.mask, pq, cfg.exclusion_radius,
     )
     return BackgroundDiagnostics(
         mres.mask, mres.source_mask, mres.exclusion_mask, mres.requested_order,
-        mres.effective_order, mres.condition_number, phi_f, sol.coeffs, sol.bkg_chol,
+        mres.effective_order, mres.condition_number, phi_f, coeffs, bkg_chol,
         sol.tau_scale, sol.n_valid_pixels, sol.n_tukey_inliers, sol.used_huber_fallback,
-        was_sub, r_c, mres.dark_median_image, sol.smear_chol,
+        was_sub, r_c, mres.dark_median_image, smear_chol,
+        halo=mres.halo, temporal=temporal, coeffs_raw=sol.coeffs,
+        order_cap_note=mres.order_cap_note,
     )
+
+
+def _column_or_none(data: Any, cmap: dict[str, str], name: str, dtype: Any) -> Any:
+    if name not in cmap:
+        return None
+    return np.asarray(data[cmap[name]], dtype=dtype)
 
 
 def _fit_tpf_background_core(
@@ -487,6 +584,8 @@ def _fit_tpf_background_core(
     qm = getattr(tpf, "quality_mask", None)
     use_q = qm is not None and len(qm) == n_raw
     gmask = np.asarray(qm, dtype=bool) if use_q else np.ones(n_raw, dtype=bool)
+    if cfg.sky_level is not None:
+        return hdul, cmap, gmask, _fixed_sky_result((n_raw, ny, nx), cfg, was_sub)
     midx = np.flatnonzero(gmask if np.any(gmask) else np.ones(n_raw, dtype=bool))
     mdt = np.float32 if fcol.dtype.itemsize <= 4 else np.float64
     u_m = np.empty((midx.size, ny, nx), dtype=mdt)
@@ -521,6 +620,7 @@ def _fit_tpf_background_core(
         source_mag_limit=cfg.source_mag_limit,
         max_source_radius=cfg.max_source_radius, obs_time=use_t,
         allow_downgrade=cfg.allow_downgrade,
+        eps_sky=cfg.eps_sky if cfg.halo_aware else None,
     )
     del u_m, s_buf
 
@@ -552,8 +652,26 @@ def _fit_tpf_background_core(
         u_bg, s_bg if any_i else None, mres,
         read_smear_err(hdul, apply_quality_mask=False),
         _sample_u, np.flatnonzero(gmask), pq, cfg, was_sub,
+        time=_column_or_none(data, cmap, "TIME", np.float64),
+        quality=_column_or_none(data, cmap, "QUALITY", None),
     )
     return hdul, cmap, gmask, diag
+
+
+def _array_estimate(
+    diag: BackgroundDiagnostics, tpf: Any, unit: Any, is_q: bool, want_diag: bool
+) -> Any:
+    odt = np.float32 if (not is_q and tpf.dtype.itemsize <= 4) else np.float64
+    br, er = reconstruct_background_chunked(
+        diag.coeffs, diag.bkg_chol, diag.bkg_basis,
+        smear_chol=diag.smear_chol, chunk_size=_IO_CHUNK, out_dtype=odt,
+    )
+    est = BackgroundEstimate(
+        Quantity(br, unit) if is_q else br,
+        Quantity(er, unit) if is_q else er,
+        diag.bkg_mask,
+    )
+    return (est, diag) if want_diag else est
 
 
 def estimate_background(
@@ -564,6 +682,10 @@ def estimate_background(
     obs_time: Time | str | float | None = None, allow_downgrade: bool | None = None,
     flux_err: np.ndarray | Quantity | None = None,
     pixel_quality: np.ndarray | None = None, smear_err: np.ndarray | None = None,
+    halo_aware: bool | None = None, eps_sky: float | None = None,
+    temporal_prior: bool | None = None, sky_level: float | None = None,
+    sky_level_err: float | None = None,
+    time: np.ndarray | None = None, quality: np.ndarray | None = None,
     return_diagnostics: bool = False, verbose: bool | None = None,
 ) -> BackgroundEstimate | tuple[BackgroundEstimate, BackgroundDiagnostics]:
     """Estimate a 2D Chebyshev background on a TPF, ``HDUList``, or 3D array."""
@@ -571,6 +693,8 @@ def estimate_background(
         config, order=order, exclusion_radius=exclusion_radius,
         source_mag_limit=source_mag_limit, max_source_radius=max_source_radius,
         allow_downgrade=allow_downgrade, verbose=verbose,
+        halo_aware=halo_aware, eps_sky=eps_sky, temporal_prior=temporal_prior,
+        sky_level=sky_level, sky_level_err=sky_level_err,
     )
     if isinstance(tpf, np.ndarray | Quantity):
         is_q = isinstance(tpf, Quantity)
@@ -592,6 +716,9 @@ def estimate_background(
             sa = np.asarray(raw_e, dtype=np.float64)
             if sa.shape != ua.shape:
                 raise ValueError(f"flux_err shape {sa.shape} != flux {ua.shape}.")
+        if cfg.sky_level is not None:
+            diag = _fixed_sky_result(ua.shape, cfg, False)
+            return _array_estimate(diag, tpf, unit, is_q, return_diagnostics)
         mr = build_background_mask(
             ua, sigma_u=sa, pixel_quality=pixel_quality, order=cfg.order, mask=mask,
             wcs=wcs, catalog_table=catalog_table, gaia_sources=gaia_sources,
@@ -599,23 +726,14 @@ def estimate_background(
             source_mag_limit=cfg.source_mag_limit,
             max_source_radius=cfg.max_source_radius, obs_time=obs_time,
             allow_downgrade=cfg.allow_downgrade,
+            eps_sky=cfg.eps_sky if cfg.halo_aware else None,
         )
         diag = _solve_and_diagnose(
             ua[:, mr.mask], sa[:, mr.mask] if sa is not None else None, mr, smear_err,
             lambda idx: ua[idx], np.arange(ua.shape[0], dtype=np.intp),
-            pixel_quality, cfg, False,
+            pixel_quality, cfg, False, time=time, quality=quality,
         )
-        odt = np.float32 if (not is_q and tpf.dtype.itemsize <= 4) else np.float64
-        br, er = reconstruct_background_chunked(
-            diag.coeffs, diag.bkg_chol, diag.bkg_basis,
-            smear_chol=diag.smear_chol, chunk_size=_IO_CHUNK, out_dtype=odt,
-        )
-        est = BackgroundEstimate(
-            Quantity(br, unit) if is_q else br,
-            Quantity(er, unit) if is_q else er,
-            diag.bkg_mask,
-        )
-        return (est, diag) if return_diagnostics else est
+        return _array_estimate(diag, tpf, unit, is_q, return_diagnostics)
 
     hdul, _, gm, diag = _fit_tpf_background_core(
         tpf, cfg=cfg, mask=mask, catalog_table=catalog_table,
@@ -689,6 +807,53 @@ def _write_subtracted_columns_into_hdulist(
     return hdul
 
 
+def _write_tessbkgd_header_cards(
+    hdul: fits.HDUList, diag: BackgroundDiagnostics
+) -> None:
+    """Record the halo-aware sky selection and temporal prior in the PIXELS header."""
+    h = hdul[1].header
+    if diag.sky_level is not None:
+        h["TBSKYLEV"] = (float(diag.sky_level), "[e/s/pix] user-supplied sky level")
+        return
+    halo = diag.halo
+    if halo is not None:
+        if halo.message == "halo-aware selection disabled":
+            h["TBHALO"] = (False, "halo-aware sky selection used")
+        else:
+            h["TBHALO"] = (bool(halo.ok), "halo-aware sky selection used")
+            h["TBHALOFB"] = (not halo.ok, "halo fit failed: fixed exclusion radius")
+            if halo.ok:
+                h["TBHALOA"] = (float(halo.amplitude), "[e/s/pix] halo amplitude, r=1")
+                h["TBHALOAL"] = (float(halo.alpha), "halo power-law index")
+                h["TBHALOB"] = (float(halo.sky), "[e/s/pix] sky level from halo fit")
+                h["TBSKYRAD"] = (float(halo.sky_radius), "[pix] sky exclusion radius")
+                h["TBEPSSKY"] = (float(halo.eps_sky), "halo/sky ratio allowed in sky")
+        if np.any(diag.bkg_mask) and np.all(np.isfinite(halo.centre)):
+            yy, xx = np.nonzero(diag.bkg_mask)
+            r = np.hypot(yy - halo.centre[0], xx - halo.centre[1])
+            h["TBSKYN"] = (int(r.size), "number of sky pixels used")
+            h["TBSKYR0"] = (float(r.min()), "[pix] nearest sky pixel to the star")
+            h["TBSKYR1"] = (float(r.max()), "[pix] furthest sky pixel from the star")
+    if diag.order_cap_note:
+        h["TBORDCAP"] = (diag.order_cap_note[:60], "order cap applied")
+    t = diag.temporal
+    if t is not None:
+        h["TBTPRIOR"] = (bool(t.applied), "temporal prior applied to background")
+        if t.applied:
+            h["TBTPN"] = (int(t.n_fit), "cadences used in the temporal fit")
+            h["TBTPGATE"] = (int(t.gated.sum()), "cadences gated as outliers")
+            h["TBTPFLAG"] = (int(t.flagged.sum()), "stray-light cadences kept raw")
+            for i in range(len(t.amplitude)):
+                h[f"TBAMP{i + 1:02d}"] = (
+                    float(t.amplitude[i]), f"Matern amplitude, coeff {i + 1}"
+                )
+                h[f"TBELL{i + 1:02d}"] = (
+                    float(t.timescale[i]), f"Matern timescale, coeff {i + 1}"
+                )
+        else:
+            h["TBTPNOTE"] = (str(t.reason)[:60], "why the temporal prior was skipped")
+
+
 def _construct_clean_tpf(
     src: Any, hdul: fits.HDUList
 ) -> lk.targetpixelfile.TargetPixelFile:
@@ -706,6 +871,9 @@ def subtract_background(
     exclusion_radius: float | None = None, wcs: WCS | None = None,
     source_mag_limit: float | None = None, max_source_radius: float | None = None,
     obs_time: Time | str | float | None = None, allow_downgrade: bool | None = None,
+    halo_aware: bool | None = None, eps_sky: float | None = None,
+    temporal_prior: bool | None = None, sky_level: float | None = None,
+    sky_level_err: float | None = None,
     return_diagnostics: bool = False, verbose: bool | None = None,
 ) -> (
     lk.targetpixelfile.TargetPixelFile
@@ -716,6 +884,8 @@ def subtract_background(
         config, order=order, exclusion_radius=exclusion_radius,
         source_mag_limit=source_mag_limit, max_source_radius=max_source_radius,
         allow_downgrade=allow_downgrade, verbose=verbose,
+        halo_aware=halo_aware, eps_sky=eps_sky, temporal_prior=temporal_prior,
+        sky_level=sky_level, sky_level_err=sky_level_err,
     )
     sh, _, _, diag = _fit_tpf_background_core(
         tpf, cfg=cfg, mask=mask, catalog_table=catalog_table,
@@ -732,6 +902,7 @@ def subtract_background(
         bkg_used_mask=diag.bkg_mask, bkg_order=diag.effective_order,
         source_mask=diag.source_mask if np.any(diag.source_mask) else None,
     )
+    _write_tessbkgd_header_cards(nh, diag)
     out = _construct_clean_tpf(tpf, nh)
     return (out, diag) if return_diagnostics else out
 
@@ -797,6 +968,7 @@ class bkgd_tpf(lk.TessTargetPixelFile):
             bkg_used_mask=diag.bkg_mask, bkg_order=diag.effective_order,
             source_mask=diag.source_mask if np.any(diag.source_mask) else None,
         )
+        _write_tessbkgd_header_cards(hdul, diag)
         _sync_tpf_meta(self, hdul)
         out = Quantity(hdul[1].data["FLUX_BKG"][gm], unit=self._column_unit("FLUX"))
         return out, diag.bkg_mask
