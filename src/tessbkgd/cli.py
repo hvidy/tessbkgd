@@ -50,6 +50,27 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--no-downgrade", action="store_true", help="Disable auto-downgrade."
     )
+    p.add_argument(
+        "--eps-sky", type=float, default=None,
+        help="A pixel is sky only where the fitted star halo is below EPS_SKY x sky "
+        "(default 0.1).",
+    )
+    p.add_argument(
+        "--no-halo-aware", action="store_true",
+        help="Use only the fixed --exclusion-radius around saturated stars.",
+    )
+    p.add_argument(
+        "--no-temporal-prior", action="store_true",
+        help="Keep the independent per-cadence fit (no smoothing in time).",
+    )
+    p.add_argument(
+        "--sky-level", type=float, default=None,
+        help="Subtract this constant sky (e/s per pixel) instead of fitting one.",
+    )
+    p.add_argument(
+        "--sky-level-err", type=float, default=0.0,
+        help="Uncertainty of --sky-level (e/s per pixel, default 0).",
+    )
     p.add_argument("--plot", type=Path, default=None, help="Save 4-panel figure path.")
     p.add_argument("--overwrite", action="store_true", help="Overwrite output FITS.")
     p.add_argument("-v", "--verbose", action="store_true", help="Print fit progress.")
@@ -67,6 +88,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         order=args.order,
         exclusion_radius=args.exclusion_radius,
         allow_downgrade=not args.no_downgrade,
+        halo_aware=not args.no_halo_aware,
+        eps_sky=args.eps_sky,
+        temporal_prior=not args.no_temporal_prior,
+        sky_level=args.sky_level,
+        sky_level_err=args.sky_level_err,
         return_diagnostics=True,
         verbose=args.verbose,
     )

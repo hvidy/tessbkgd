@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import tomllib
+from functools import partial
 from pathlib import Path
 
 import astropy.units as u
@@ -17,9 +18,9 @@ from astropy.wcs import WCS
 import tessbkgd
 from tessbkgd import (
     PixelQuality,
-    estimate_background,
-    subtract_background,
 )
+from tessbkgd import estimate_background as _estimate_background
+from tessbkgd import subtract_background as _subtract_background
 from tessbkgd._contract import (
     HALOCVER,
     BkgCovariance,
@@ -36,6 +37,13 @@ from tessbkgd.masking import (
     build_background_mask,
     normalized_grid,
 )
+
+# These tests check the calibration of the per-cadence robust fit and its
+# covariance with white-noise Monte Carlo around a constant sky.  The temporal
+# prior (tested in test_tessbkgd_halo_prior.py) deliberately averages that noise
+# away, so it is switched off here.
+estimate_background = partial(_estimate_background, temporal_prior=False)
+subtract_background = partial(_subtract_background, temporal_prior=False)
 
 
 def _build_mundey_tpf(

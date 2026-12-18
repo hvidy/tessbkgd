@@ -4,6 +4,23 @@ All notable changes to `tessbkgd` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Halo-aware sky selection (`halo.py`, `masking.py`)**: Around a saturated star the median image is fitted with `A r^-alpha + B` and a pixel is sky only where `A r^-alpha < eps_sky * B` (`eps_sky=0.1`); `exclusion_radius` becomes the minimum radius. Fit parameters, sky radius and sky-pixel range are written to the PIXELS header (`TBHALO`, `TBHALOFB`, `TBHALOA`, `TBHALOAL`, `TBHALOB`, `TBSKYRAD`, `TBEPSSKY`, `TBSKYN`, `TBSKYR0`, `TBSKYR1`). A failed fit falls back to the fixed radius with a `UserWarning` and `TBHALOFB = True`. `halo_aware=False` restores the previous mask.
+- **Order cap without extrapolation (`masking.cap_order_to_target_support`)**: with a saturated star the polynomial order is limited to what the sky pixels constrain at the star (constant when the star lies outside the sky pixels' bounding box, otherwise at most the number of distinct sky rows/columns on the thinner side). Recorded in `TBORDCAP`.
+- **`NoSkyPixelsError` and `sky_level=`**: when the halo-aware radius leaves no sky pixel the fit raises instead of falling back silently; `sky_level` / `sky_level_err` supply the sky directly (`TBSKYLEV`).
+- **Temporal prior (`temporal.py`)**: Matern-3/2 state-space smoother (Kalman filter + RTS) over the per-cadence background coefficients, default on (`temporal_prior=False` for the previous output). Innovation gating at 5 sigma; stray-light-flagged cadences (`QUALITY` 2048/4096) keep their per-cadence fit. `BKG_CHOL` and `FLUX_BKG_ERR` come from the smoothed state and already include column-smear noise. Hyperparameters in the header (`TBTPRIOR`, `TBTPN`, `TBTPGATE`, `TBTPFLAG`, `TBAMPnn`, `TBELLnn`, `TBTPNOTE`).
+- **Stray-light episodes found in the data (`temporal.find_straylight_episodes`)**: cadences inside scattered-light episodes (clusters of steps more than 8 robust sigma, or a sky level more than 8 robust sigma above its 3-day running lower quartile) are excluded from the hyperparameter fit, keep their per-cadence estimate, are returned as `TemporalPriorResult.detected`, and get `QUALITY` bit 4096 in the output TPF (`TBTPDET`). No contract change.
+- **Strap-column fallback (`masking.py`)**: when fewer than 50 (or 10 per coefficient) sky pixels remain outside the `STRAP_COL` pixels, those pixels are admitted as sky, with a `UserWarning`, `BackgroundDiagnostics.strap_fallback` and `TBSTRAP`; strap columns respond a few per cent differently from normal ones, so the background is then uncertain at that level.
+- CLI: `--eps-sky`, `--no-halo-aware`, `--no-temporal-prior`, `--sky-level`, `--sky-level-err`.
+
+### Changed
+- Default behaviour changes (both can be switched off): halo-aware selection and the temporal prior. A cutout so narrow that the halo covers every pixel now raises `NoSkyPixelsError` instead of using a halo-contaminated fit.
+
+### Documentation
+- Corrected the robust iteration counts: the solver does a median-seeded Huber solve plus 7 Huber steps (8 Huber solves) and 2 Tukey steps, as the README says; the "4 Huber + 1 Tukey" in the 2.0.0 entry below was out of date.
+
 ## [2.0.2] - 2026-12-17
 
 ### Fixed
@@ -24,7 +41,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 - **Functional `lightkurve` API (`subtract_background`, `estimate_background`)**: Pure functional entry points operating across all raw rows of `hdu[1]` without mutating caller `TargetPixelFile` instances, returning `BackgroundEstimate` and optional `BackgroundDiagnostics`.
-- **2D QR-equilibrated Chebyshev Huber–Tukey IRLS solver (`solver.py`)**: Batched JAX solver executing 4 convex Huber steps (`c_H = 1.345`) plus 1 rank-guarded Tukey biweight step (`c_B = 4.685`) with adaptive MAD standardization over 8,192-cadence chunks (`< 270 MB` RAM) on an orthonormalized Chebyshev basis (`equilibrate_chebyshev_basis`).
+- **2D QR-equilibrated Chebyshev Huber–Tukey IRLS solver (`solver.py`)**: Batched JAX solver executing 4 convex Huber steps (`c_H = 1.345`) plus 1 rank-guarded Tukey biweight step (`c_B = 4.685`) *(as first released; see Unreleased for the current counts)* with adaptive MAD standardization over 8,192-cadence chunks (`< 270 MB` RAM) on an orthonormalized Chebyshev basis (`equilibrate_chebyshev_basis`).
 - **Analytical sandwich covariance & column-coherent `SMEAR_ERR` propagation**: Separates `P x P` coefficient covariance into pixel-independent sandwich Cholesky factors (`BKG_CHOL`, conditional on column smear with Street–Carroll–Ruppert scaling on within-column centred residuals for `halophot`) and positive semi-definite column-coherent `SMEAR_ERR` covariance (`Sigma_{beta,smear,t}`) propagated into standalone `FLUX_BKG_ERR`, while preserving idempotent `subtract_background` round-trips.
 - **`HALOCVER = 1` cross-package FITS contract (`_contract.py`)**: Standardized `HALOCVER`, `PixelQuality` (`NONE`, `STRAP_COL`, `SAT_BLEED`, `SMEAR_UNRESOLVED`, `SOURCE_MASK`, `BKG_USED`), `BkgCovariance`, `read_bkgsub_state`, `read_smear_err`, `read_bkg_covariance`, `write_tessbkgd_provenance`, `pack_bkg_chol`, `unpack_bkg_chol`, and `resolve_cache_dir` (with `$TESSBKGD_CACHE_DIR` -> `$TESS_BRIGHT_CACHE_DIR` -> `$SCRATCH/.cache/tess_bright` -> `$XDG_CACHE_HOME/tess_bright` -> `~/.cache/tess_bright` precedence, `create` flag, and symlink-aware `/fred` inode protection).
 - **Dark-cadence detrended sky masking & WCS Gaia source masks (`masking.py`)**: Gradient-tolerant dark-25% median background masking (`build_background_mask`), per-cadence detrended temporal MAD variable-star rejection, circular Moffat-wing catalogue exclusion (`build_wcs_source_mask`), and curvature/rank auto-downgrade down to `BKG_ORD = 0` (including tiny `2x2` cutouts).

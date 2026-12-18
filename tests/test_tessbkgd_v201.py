@@ -185,6 +185,7 @@ def test_tbkg01_single_pixel_per_column_smear_fallback() -> None:
         _make_tpf(u_1a, flux_err=None, smear_err=se_1a),
         order=1,
         mask=mask_1pc,
+        temporal_prior=False,  # per-cadence calibration test
         return_diagnostics=True,
     )
     sub_tiny, diag_tiny = subtract_background(

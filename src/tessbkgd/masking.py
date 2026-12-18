@@ -18,6 +18,7 @@ from erfa import ErfaWarning
 from scipy.ndimage import binary_dilation, label
 
 from ._contract import PixelQuality
+from .halo import HaloFit, fit_halo_profile
 
 ORDER_NAMES: dict[int, str] = {0: "pedestal", 1: "linear", 2: "quadratic", 3: "cubic"}
 _NAME_TO_ORDER: dict[str, int] = {v: k for k, v in ORDER_NAMES.items()}
@@ -30,6 +31,12 @@ _MAX_PRE_QR_KAPPA = 100.0
 _MAX_INTERIOR_GAP_FRACTION = 0.5
 _MIN_SURVIVING_PIXELS = 3
 _MIN_WARN_PIXELS = 20
+# Strap-column pixels are normally kept out of the sky.  They are admitted only when
+# the sky would otherwise have fewer than this many pixels per fitted coefficient
+# (and never fewer than _STRAP_FALLBACK_MIN_PIXELS): ten per parameter keeps the
+# robust (Huber/Tukey) fit and its sandwich covariance well conditioned.
+_PIXELS_PER_COEFFICIENT = 10
+_STRAP_FALLBACK_MIN_PIXELS = 50
 _CADENCE_CHUNK = 8192
 _MAX_TEMPORAL_CADENCES = 4096
 
@@ -54,6 +61,13 @@ class BackgroundMaskResult:
     dark_median_image: np.ndarray | None
     coarse_surface: np.ndarray | None
     sky_sigma: float | None
+    halo: HaloFit | None = None
+    order_cap_note: str | None = None
+    strap_fallback: bool = False  # STRAP_COL pixels were admitted as sky
+
+
+class NoSkyPixelsError(ValueError):
+    """No pixel is far enough from the star's halo to serve as sky."""
 
 
 def _parse_single_order(order: Any) -> int:
@@ -538,11 +552,34 @@ def build_wcs_source_mask(
     return mask
 
 
+def _component_centre(
+    med: np.ndarray, sat_f: np.ndarray, comp: np.ndarray,
+    rr: np.ndarray, cc: np.ndarray,
+) -> tuple[float, float]:
+    """Flux-weighted ``(row, col)`` centre of one saturated component."""
+    cp = sat_f & comp
+    if np.any(cp):
+        w = np.maximum(np.where(cp, med, 0.0), 0.0)
+        ws = float(np.sum(w))
+        if ws > 0:
+            return float(np.sum(rr * w) / ws), float(np.sum(cc * w) / ws)
+        return float(np.mean(rr[cp])), float(np.mean(cc[cp]))
+    return float(np.mean(rr[comp])), float(np.mean(cc[comp]))
+
+
 def _build_saturated_exclusion_mask(
     u_cube: np.ndarray, pq: np.ndarray | None, *, exclusion_radius: float,
     wcs: WCS | None = None, target_coords: tuple[float, float] | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Build circular ``exclusion_radius`` + ``+/-2``-col bleed exclusion mask."""
+    sky_candidates: np.ndarray | None = None, eps_sky: float | None = None,
+) -> tuple[np.ndarray, np.ndarray, HaloFit | None, np.ndarray | None]:
+    """Build the star exclusion mask: bleed columns plus a circle round each core.
+
+    With ``eps_sky`` set, the brightest saturated star's circle grows to the radius
+    where its fitted halo drops below ``eps_sky`` x sky (never below
+    ``exclusion_radius``).  Returns ``(exclusion, saturated, halo, fixed_exclusion)``;
+    ``halo`` is None without a saturated star, and ``fixed_exclusion`` is the mask
+    the fixed radius alone would give (None unless the halo radius is larger).
+    """
     n_cad, ny, nx = u_cube.shape
     excl = np.zeros((ny, nx), dtype=bool)
     with warnings.catch_warnings():
@@ -558,7 +595,7 @@ def _build_saturated_exclusion_mask(
     )
     sat_c = sat_f | sat_b
     if exclusion_radius <= 0.0 or not np.any(sat_c):
-        return excl, sat_c
+        return excl, sat_c, None, None
 
     if np.any(sat_b):
         st = np.ones((1, 2 * _BLEED_LATERAL_BUFFER + 1), dtype=bool)
@@ -567,21 +604,36 @@ def _build_saturated_exclusion_mask(
     rr, cc = np.meshgrid(
         np.arange(ny, dtype=np.float64), np.arange(nx, dtype=np.float64), indexing="ij"
     )
-    r2 = float(exclusion_radius) ** 2
     lbl, n_comp = label(sat_c)
-    for cid in range(1, n_comp + 1):
-        comp = lbl == cid
-        cp = sat_f & comp
-        if np.any(cp):
-            w = np.maximum(np.where(cp, med, 0.0), 0.0)
-            ws = float(np.sum(w))
-            if ws > 0:
-                cy, cx = float(np.sum(rr * w) / ws), float(np.sum(cc * w) / ws)
-            else:
-                cy, cx = float(np.mean(rr[cp])), float(np.mean(cc[cp]))
+    comps = [lbl == cid for cid in range(1, n_comp + 1)]
+    centres = [_component_centre(med, sat_f, c, rr, cc) for c in comps]
+    flux = [
+        float(np.sum(np.maximum(np.where(c & sat_f, med, 0.0), 0.0))) for c in comps
+    ]
+    main = int(np.argmax(flux))
+
+    r_fix = float(exclusion_radius)
+    r_main = r_fix
+    if eps_sky is not None and sky_candidates is not None:
+        usable = np.asarray(sky_candidates, dtype=bool) & ~excl & ~sat_c
+        halo = fit_halo_profile(med, usable, centres[main], r_fix, eps_sky)
+        if halo.ok:
+            r_main = max(r_fix, halo.sky_radius)
         else:
-            cy, cx = float(np.mean(rr[comp])), float(np.mean(cc[comp]))
-        excl |= (rr - cy) ** 2 + (cc - cx) ** 2 <= r2
+            warnings.warn(
+                f"Halo-aware sky selection failed ({halo.message}); using the fixed "
+                f"exclusion_radius={r_fix:g} px.",
+                UserWarning, stacklevel=4,
+            )
+    else:
+        halo = HaloFit(False, "halo-aware selection disabled", centres[main])
+
+    fixed = excl.copy() if r_main > r_fix else None
+    for k, (cy, cx) in enumerate(centres):
+        d2 = (rr - cy) ** 2 + (cc - cx) ** 2
+        excl |= d2 <= (r_main if k == main else r_fix) ** 2
+        if fixed is not None:
+            fixed |= d2 <= r_fix**2
 
     has_w = target_coords is not None and wcs is not None and getattr(
         wcs, "has_celestial", False
@@ -598,10 +650,13 @@ def _build_saturated_exclusion_mask(
                 in_x = -exclusion_radius <= cf <= nx - 1 + exclusion_radius
                 in_y = -exclusion_radius <= yf <= ny - 1 + exclusion_radius
                 if np.isfinite(cf) and np.isfinite(yf) and in_x and in_y:
-                    excl |= (rr - yf) ** 2 + (cc - cf) ** 2 <= r2
+                    d2 = (rr - yf) ** 2 + (cc - cf) ** 2
+                    excl |= d2 <= r_main**2
+                    if fixed is not None:
+                        fixed |= d2 <= r_fix**2
             except Exception:
                 pass
-    return excl, sat_c
+    return excl, sat_c, halo, fixed
 
 
 def _qr_equilibrate(design: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
@@ -926,6 +981,41 @@ def _estimate_cadence_sky_sigma(u_cube: np.ndarray, sig_u: np.ndarray | None) ->
     return 1.0
 
 
+def cap_order_to_target_support(
+    order: tuple[int, int], sky: np.ndarray, target: tuple[float, float]
+) -> tuple[tuple[int, int], str | None]:
+    """Limit the polynomial order to what the sky pixels constrain at the target.
+
+    The background is evaluated at the star, so the surface must be interpolated
+    there, never extrapolated.  The rule:
+
+    1. If sky pixels do not lie on both sides of the target along both axes (the
+       target is outside the bounding box of the sky), fit a constant, ``(0, 0)``.
+    2. Otherwise, along each axis the order may not exceed the number of distinct
+       sky rows (columns) on the *thinner* side of the target.
+
+    The axis-length default and the conditioning guards still apply afterwards.
+    Returns the capped order and a note (None when nothing changed).
+    """
+    ty, tx = target
+    rows = np.flatnonzero(np.any(sky, axis=1)).astype(np.float64)
+    cols = np.flatnonzero(np.any(sky, axis=0)).astype(np.float64)
+    sides = [
+        (int(np.count_nonzero(rows < ty)), int(np.count_nonzero(rows > ty))),
+        (int(np.count_nonzero(cols < tx)), int(np.count_nonzero(cols > tx))),
+    ]
+    if min(min(s) for s in sides) == 0:
+        capped = (0, 0)
+        why = (
+            f"sky pixels do not surround the star at (row {ty:.1f}, col {tx:.1f}); "
+            "fitting a constant per cadence"
+        )
+    else:
+        capped = (min(order[0], min(sides[0])), min(order[1], min(sides[1])))
+        why = "sky pixels on the thinner side of the star limit the order"
+    return (capped, why) if capped != tuple(order) else (tuple(order), None)
+
+
 def build_background_mask(
     u_cube: np.ndarray, *, sigma_u: np.ndarray | None = None,
     pixel_quality: np.ndarray | None = None, order: OrderSpec = None,
@@ -935,8 +1025,13 @@ def build_background_mask(
     target_coords: tuple[float, float] | None = None,
     source_mag_limit: float = 19.0, max_source_radius: float | None = None,
     obs_time: Time | str | float | None = None, allow_downgrade: bool = True,
+    eps_sky: float | None = 0.1,
 ) -> BackgroundMaskResult:
-    """Build or validate ``Omega_bg`` with exclusion zones and order guards."""
+    """Build or validate ``Omega_bg`` with exclusion zones and order guards.
+
+    ``eps_sky`` switches on halo-aware sky selection around a saturated star (see
+    :mod:`tessbkgd.halo`); ``None`` keeps the fixed ``exclusion_radius`` only.
+    """
     if u_cube.ndim != 3:
         raise ValueError(f"u_cube must be 3D (N_cad, ny, nx), got {u_cube.shape}.")
     if exclusion_radius < 0.0 or not np.isfinite(exclusion_radius):
@@ -969,17 +1064,20 @@ def build_background_mask(
         return BackgroundMaskResult(fm, smask, empty, req, eff, kap, None, None, None)
 
     epq = np.ones((ny, nx), dtype=bool)
+    epq_strap = None  # same as epq but with STRAP_COL pixels allowed (fallback)
     if pixel_quality is not None:
         pq = np.asarray(pixel_quality, dtype=np.uint16)
         if pq.shape != (ny, nx):
             raise ValueError(f"pixel_quality shape {pq.shape} != ({ny}, {nx}).")
-        eb = np.uint16(
-            PixelQuality.STRAP_COL
-            | PixelQuality.SAT_BLEED
+        eb_other = np.uint16(
+            PixelQuality.SAT_BLEED
             | PixelQuality.SMEAR_UNRESOLVED
             | PixelQuality.SOURCE_MASK
         )
-        epq &= (pq & eb) == 0
+        is_strap = (pq & np.uint16(PixelQuality.STRAP_COL)) != 0
+        epq &= ((pq & eb_other) == 0) & ~is_strap
+        if np.any(is_strap):
+            epq_strap = ((pq & eb_other) == 0) & np.ones((ny, nx), dtype=bool)
 
     fcnt = np.zeros((ny, nx), dtype=np.int64)
     lov, hiv = np.full((ny, nx), np.inf), np.full((ny, nx), -np.inf)
@@ -996,22 +1094,55 @@ def build_background_mask(
         | ((lov == 0.0) & (hiv == 0.0))
         | ((fcnt >= 2) & (lov == hiv) & (lov <= 0.0))
     )
-    elive = epq & (~dead)
     min_s = 1 if (allow_downgrade and ny * nx < 6) else _MIN_SURVIVING_PIXELS
+
+    def _select_sky(allowed: np.ndarray) -> tuple[Any, ...]:
+        live = allowed & (~dead)
+        if int(np.count_nonzero(live)) < min_s:
+            return live, None, None, None, None, np.zeros((ny, nx), dtype=bool)
+        ex, sc, ha, fx = _build_saturated_exclusion_mask(
+            u_cube, pixel_quality, exclusion_radius=exclusion_radius,
+            wcs=wcs, target_coords=target_coords,
+            sky_candidates=live & (~smask), eps_sky=eps_sky,
+        )
+        return live, ex, sc, ha, fx, live & (~smask) & (~ex)
+
+    elive, excl, sat_c, halo, fixed_excl, elig = _select_sky(epq)
+    strap_fallback = False
+    wanted = max(
+        _STRAP_FALLBACK_MIN_PIXELS, _PIXELS_PER_COEFFICIENT * n_basis_for_order(req)
+    )
+    if epq_strap is not None and int(np.count_nonzero(elig)) < wanted:
+        alt = _select_sky(epq_strap)
+        n_alt, n_now = int(np.count_nonzero(alt[5])), int(np.count_nonzero(elig))
+        if n_alt > n_now:
+            elive, excl, sat_c, halo, fixed_excl, elig = alt
+            strap_fallback = True
+            warnings.warn(
+                f"Only {n_now} sky pixels lie outside the strap columns (wanted "
+                f"{wanted}); admitting STRAP_COL pixels as sky, giving {n_alt}. "
+                "Strap columns respond a few per cent differently from normal ones, "
+                "so the background is uncertain at that level.",
+                UserWarning, stacklevel=3,
+            )
     nl = int(np.count_nonzero(elive))
     if nl < min_s:
         raise ValueError(f"Insufficient finite background pixels ({nl} < {min_s}).")
-
-    excl, sat_c = _build_saturated_exclusion_mask(
-        u_cube, pixel_quality, exclusion_radius=exclusion_radius,
-        wcs=wcs, target_coords=target_coords,
-    )
-    elig = elive & (~smask) & (~excl)
     min_r = (
         min_s if allow_downgrade else max(_MIN_SURVIVING_PIXELS, n_basis_for_order(req))
     )
     nel = int(np.count_nonzero(elig))
     if nel < min_r:
+        if fixed_excl is not None and halo is not None and halo.ok:
+            n_fixed = int(np.count_nonzero(elive & (~smask) & (~fixed_excl)))
+            if n_fixed >= min_r:
+                raise NoSkyPixelsError(
+                    f"The star's halo (A r^-alpha with A={halo.amplitude:.3g}, "
+                    f"alpha={halo.alpha:.2f}, sky B={halo.sky:.3g} e/s) stays above "
+                    f"{halo.eps_sky:g} x sky out to {halo.sky_radius:.0f} px, leaving "
+                    f"{nel} sky pixels (need {min_r}). Use a wider cutout, raise "
+                    "eps_sky, or pass sky_level=<e/s per pixel> to supply the sky."
+                )
         if not allow_downgrade:
             raise ValueError(
                 f"Insufficient pixels ({nel} < {min_r}) after "
@@ -1036,7 +1167,8 @@ def build_background_mask(
             UserWarning, stacklevel=3,
         )
         return BackgroundMaskResult(
-            fbm, smask, excl, req, (0, 0), 1.0, None, None, None
+            fbm, smask, excl, req, (0, 0), 1.0, None, None, None, halo,
+            strap_fallback=strap_fallback,
         )
 
     cq10 = np.full(n_cad, np.nan, dtype=np.float64)
@@ -1082,8 +1214,16 @@ def build_background_mask(
             )
 
     fm = _reject_anomalous_temporal_mad(u_cube, sigma_u, spm, req)
+    guard_req, cap_note = req, None
+    if halo is not None and eps_sky is not None and allow_downgrade:
+        guard_req, cap_note = cap_order_to_target_support(req, fm, halo.centre)
+        if cap_note is not None:
+            warnings.warn(
+                f"Background order capped from {req} to {guard_req}: {cap_note}.",
+                UserWarning, stacklevel=3,
+            )
     eff, kap = apply_curvature_and_rank_guards(
-        fm, req, allow_downgrade=allow_downgrade
+        fm, guard_req, allow_downgrade=allow_downgrade
     )
     nfn = int(np.count_nonzero(fm))
     if ny * nx >= _MIN_WARN_PIXELS and nfn < _MIN_WARN_PIXELS:
@@ -1093,4 +1233,7 @@ def build_background_mask(
             "or use a wider cutout.",
             UserWarning, stacklevel=3,
         )
-    return BackgroundMaskResult(fm, smask, excl, req, eff, kap, mimg, p0s, ssig)
+    return BackgroundMaskResult(
+        fm, smask, excl, req, eff, kap, mimg, p0s, ssig, halo, cap_note,
+        strap_fallback,
+    )
