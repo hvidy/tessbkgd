@@ -44,7 +44,7 @@ def make_scene(
     t[GAP[1]:] += 0.5
     # Slow drift, plus a fast exponential ramp when the second orbit starts.
     ramp = np.where(
-        np.arange(N_CAD) >= GAP[1], 25.0 * np.exp(-(t - t[GAP[1]]) / 0.12), 0.0
+        np.arange(N_CAD) >= GAP[1], 25.0 * np.exp(-(t - t[GAP[1]]) / 0.6), 0.0
     )
     sky_t = SKY0 + 8.0 * np.sin(2.0 * np.pi * (t - 1.0) / 6.0) + ramp
 

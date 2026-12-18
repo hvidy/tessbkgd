@@ -33,7 +33,7 @@ from dataclasses import dataclass
 import jax
 import jax.numpy as jnp
 import numpy as np
-from scipy.ndimage import label, median_filter
+from scipy.ndimage import label, percentile_filter
 from scipy.optimize import minimize
 
 from ._precision import in_float64
@@ -49,10 +49,11 @@ _LOG_SIGMA_BOUNDS = (math.log(1e-3), math.log(1e3))  # in units of the data scat
 # data, so they scale with the noise of the stamp):
 _RATE_SIGMA = 8.0  # a cadence-to-cadence step this many sigma above the typical step
 _MIN_JUMPS = 3  # an episode needs at least this many such steps (a single spike has 2)
-_MERGE_DAYS = 1.0 / 24.0  # steps closer than this belong to one episode
-_PAD_DAYS = 1.0 / 48.0  # flag this much either side of an episode
-_LEVEL_SIGMA = 8.0  # episode tails: level this far above the quiet baseline
-_BASELINE_DAYS = 1.0  # running-median window of the quiet baseline
+_MERGE_DAYS = 1.0 / 24.0  # steps closer than this belong to one episode ...
+_MERGE_CADENCES = 3  # ... or than this many cadences, if that is longer
+_PAD_DAYS = 1.0 / 48.0  # flag this much either side of an episode (>= 1 cadence)
+_LEVEL_SIGMA = 8.0  # level this far above the quiet baseline
+_BASELINE_DAYS = 3.0  # window of the running lower quartile (the quiet baseline)
 _MAX_FLAGGED_FRACTION = 0.3  # more than this is not "episodes": do not trust it
 
 
@@ -190,14 +191,25 @@ def _robust_sigma(x: np.ndarray) -> float:
     return float(1.482602218505602 * np.median(np.abs(x - np.median(x))))
 
 
-def _quiet_baseline(y: np.ndarray, t: np.ndarray, quiet: np.ndarray, dt_med: float):
-    """Running median of the quiet cadences (``_BASELINE_DAYS`` wide), per column."""
+def _quiet_baseline(level: np.ndarray, dt_med: float) -> np.ndarray:
+    """Running lower quartile of the sky level (``_BASELINE_DAYS`` wide).
+
+    Scattered light only ever adds to the sky, so a low percentile follows the quiet
+    sky even through an episode that lasts a day or so; the median would not.
+    """
     n = max(3, int(round(_BASELINE_DAYS / dt_med)) | 1)
-    base = np.empty_like(y)
-    for k in range(y.shape[1]):
-        filled = np.interp(t, t[quiet], y[quiet, k])  # bridge the flagged stretches
-        base[:, k] = median_filter(filled, size=min(n, y.shape[0]), mode="nearest")
-    return base
+    return percentile_filter(level, 25.0, size=min(n, level.size), mode="nearest")
+
+
+def _runs_at_least(mask: np.ndarray, n_min: int) -> np.ndarray:
+    """Keep only the runs of True that are at least ``n_min`` long."""
+    lab, n_lab = label(mask)
+    if n_lab == 0:
+        return mask
+    sizes = np.bincount(lab.ravel())
+    keep = sizes >= n_min
+    keep[0] = False
+    return keep[lab]
 
 
 def find_straylight_episodes(
@@ -206,17 +218,23 @@ def find_straylight_episodes(
     """Cadences inside scattered-light episodes, found from the coefficients alone.
 
     The quiet sky changes by a small fraction of an e/s per cadence (the scatter of
-    the step is just the measurement noise), while an episode shows several steps
-    of tens of e/s, up and down.  An episode is a cluster of at least ``_MIN_JUMPS``
-    steps larger than ``_RATE_SIGMA`` times the robust scatter of all steps, with
-    steps of both signs (a smooth one-way ramp is not one), padded by
-    ``_PAD_DAYS``, and then grown over the neighbouring cadences whose level is
-    still ``_LEVEL_SIGMA`` robust sigmas away from the quiet running median.  A single
-    outlier makes two steps, so it is left to the innovation gate instead.
+    the step is just the measurement noise).  During an episode the level climbs or
+    falls by several e/s per cadence for a while and sits hundreds of e/s above the
+    quiet sky in between.  Two tests, each in robust sigmas of the quiet data, are
+    combined:
 
-    ``coeffs`` is ``(T, P)``, ``time`` is increasing, ``usable`` marks cadences
-    that may be examined.  Returns a boolean ``(T,)`` array (all False when the
-    data are too short or when more than ``_MAX_FLAGGED_FRACTION`` would be flagged).
+    * rate: a cluster of at least ``_MIN_JUMPS`` cadence-to-cadence steps larger
+      than ``_RATE_SIGMA`` times the robust scatter of the steps, in any
+      coefficient.  (A single spike makes two steps and is left to the innovation
+      gate.)
+    * level: the sky level (coefficient 0) at least ``_LEVEL_SIGMA`` robust sigmas
+      above its running lower quartile, for ``_MIN_JUMPS`` cadences in a row.
+
+    Each flagged stretch is padded by ``_PAD_DAYS`` (at least one cadence).
+    ``coeffs`` is ``(T, P)``, ``time`` is increasing and ``usable`` marks the
+    cadences that may be examined.  Returns a boolean ``(T,)`` array, all False when
+    the data are too short or when more than ``_MAX_FLAGGED_FRACTION`` would be
+    flagged (then the series is not "quiet with episodes").
     """
     n = coeffs.shape[0]
     out = np.zeros(n, bool)
@@ -228,54 +246,45 @@ def find_straylight_episodes(
     dt_med = float(np.median(dts[dts > 0])) if np.any(dts > 0) else 0.0
     if dt_med <= 0.0:
         return out
+    merge = max(_MERGE_DAYS, _MERGE_CADENCES * dt_med)
+    pad = max(_PAD_DAYS, dt_med)
+    ep = np.zeros(idx.size, bool)
 
-    # Steps between neighbouring cadences (not across gaps).
+    # Rate: clusters of large steps (not across data gaps).
     contiguous = (dts > 0) & (dts <= 1.5 * dt_med)
     step = np.diff(y, axis=0)
     sig_step = np.array(
         [_robust_sigma(step[contiguous, k]) for k in range(y.shape[1])]
     )
     thr = _RATE_SIGMA * np.where(sig_step > 0.0, sig_step, np.inf)
-    up = contiguous & np.any(step > thr, axis=1)
-    down = contiguous & np.any(-step > thr, axis=1)
-    jump = up | down
-    if int(np.count_nonzero(jump)) < _MIN_JUMPS:
-        return out
+    jump = contiguous & np.any(np.abs(step) > thr, axis=1)
+    if int(np.count_nonzero(jump)) >= _MIN_JUMPS:
+        tj = 0.5 * (t[:-1] + t[1:])[jump]
+        cluster = np.concatenate([[0], np.cumsum(np.diff(tj) > merge)])
+        for c in np.unique(cluster):
+            tc = tj[cluster == c]
+            if tc.size >= _MIN_JUMPS:
+                ep |= (t >= tc.min() - pad) & (t <= tc.max() + pad)
 
-    # Cluster the steps in time; keep clusters with enough steps that go both up
-    # and down.  (A one-way ramp is smooth enough for the prior to follow.)
-    tj = 0.5 * (t[:-1] + t[1:])[jump]
-    uj, dj = up[jump], down[jump]
-    cluster = np.concatenate([[0], np.cumsum(np.diff(tj) > _MERGE_DAYS)])
-    ep = np.zeros(idx.size, bool)
-    for c in np.unique(cluster):
-        sel = cluster == c
-        if sel.sum() >= _MIN_JUMPS and uj[sel].any() and dj[sel].any():
-            tc = tj[sel]
-            ep |= (t >= tc.min() - _PAD_DAYS) & (t <= tc.max() + _PAD_DAYS)
-    if not np.any(ep):
-        return out
+    # Level: far above the quiet baseline of the sky level.
+    level = y[:, 0]
+    res = level - _quiet_baseline(level, dt_med)
+    sig_res = _robust_sigma(res)
+    if sig_res > 0.0:
+        high = _runs_at_least(res - np.median(res) > _LEVEL_SIGMA * sig_res, _MIN_JUMPS)
+        for lo, hi in zip(*_run_edges(high), strict=True):
+            ep |= (t >= t[lo] - pad) & (t <= t[hi] + pad)
 
-    # Grow over the tails that are still far from the quiet level.
-    for _ in range(2):
-        quiet = ~ep
-        if np.count_nonzero(quiet) < 20:
-            return out
-        base = _quiet_baseline(y, t, quiet, dt_med)
-        res = y - base
-        sig = np.array([_robust_sigma(res[quiet, k]) for k in range(y.shape[1])])
-        sig = np.where(sig > 0.0, sig, np.inf)
-        far = np.any(np.abs(res) > _LEVEL_SIGMA * sig, axis=1)
-        lab, _ = label(far | ep)
-        touching = np.unique(lab[ep])
-        grown = np.isin(lab, touching[touching > 0])
-        if np.array_equal(grown, ep):
-            break
-        ep = grown
     if np.count_nonzero(ep) > _MAX_FLAGGED_FRACTION * idx.size:
         return out
     out[idx[ep]] = True
     return out
+
+
+def _run_edges(mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """First and last index of every run of True."""
+    d = np.diff(np.concatenate([[0], mask.astype(np.int8), [0]]))
+    return np.flatnonzero(d == 1), np.flatnonzero(d == -1) - 1
 
 
 # --------------------------------------------------------------------------
