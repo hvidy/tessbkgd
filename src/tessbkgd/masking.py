@@ -31,6 +31,12 @@ _MAX_PRE_QR_KAPPA = 100.0
 _MAX_INTERIOR_GAP_FRACTION = 0.5
 _MIN_SURVIVING_PIXELS = 3
 _MIN_WARN_PIXELS = 20
+# Strap-column pixels are normally kept out of the sky.  They are admitted only when
+# the sky would otherwise have fewer than this many pixels per fitted coefficient
+# (and never fewer than _STRAP_FALLBACK_MIN_PIXELS): ten per parameter keeps the
+# robust (Huber/Tukey) fit and its sandwich covariance well conditioned.
+_PIXELS_PER_COEFFICIENT = 10
+_STRAP_FALLBACK_MIN_PIXELS = 50
 _CADENCE_CHUNK = 8192
 _MAX_TEMPORAL_CADENCES = 4096
 
@@ -57,6 +63,7 @@ class BackgroundMaskResult:
     sky_sigma: float | None
     halo: HaloFit | None = None
     order_cap_note: str | None = None
+    strap_fallback: bool = False  # STRAP_COL pixels were admitted as sky
 
 
 class NoSkyPixelsError(ValueError):
@@ -1057,17 +1064,20 @@ def build_background_mask(
         return BackgroundMaskResult(fm, smask, empty, req, eff, kap, None, None, None)
 
     epq = np.ones((ny, nx), dtype=bool)
+    epq_strap = None  # same as epq but with STRAP_COL pixels allowed (fallback)
     if pixel_quality is not None:
         pq = np.asarray(pixel_quality, dtype=np.uint16)
         if pq.shape != (ny, nx):
             raise ValueError(f"pixel_quality shape {pq.shape} != ({ny}, {nx}).")
-        eb = np.uint16(
-            PixelQuality.STRAP_COL
-            | PixelQuality.SAT_BLEED
+        eb_other = np.uint16(
+            PixelQuality.SAT_BLEED
             | PixelQuality.SMEAR_UNRESOLVED
             | PixelQuality.SOURCE_MASK
         )
-        epq &= (pq & eb) == 0
+        is_strap = (pq & np.uint16(PixelQuality.STRAP_COL)) != 0
+        epq &= ((pq & eb_other) == 0) & ~is_strap
+        if np.any(is_strap):
+            epq_strap = ((pq & eb_other) == 0) & np.ones((ny, nx), dtype=bool)
 
     fcnt = np.zeros((ny, nx), dtype=np.int64)
     lov, hiv = np.full((ny, nx), np.inf), np.full((ny, nx), -np.inf)
@@ -1084,18 +1094,40 @@ def build_background_mask(
         | ((lov == 0.0) & (hiv == 0.0))
         | ((fcnt >= 2) & (lov == hiv) & (lov <= 0.0))
     )
-    elive = epq & (~dead)
     min_s = 1 if (allow_downgrade and ny * nx < 6) else _MIN_SURVIVING_PIXELS
+
+    def _select_sky(allowed: np.ndarray) -> tuple[Any, ...]:
+        live = allowed & (~dead)
+        if int(np.count_nonzero(live)) < min_s:
+            return live, None, None, None, None, np.zeros((ny, nx), dtype=bool)
+        ex, sc, ha, fx = _build_saturated_exclusion_mask(
+            u_cube, pixel_quality, exclusion_radius=exclusion_radius,
+            wcs=wcs, target_coords=target_coords,
+            sky_candidates=live & (~smask), eps_sky=eps_sky,
+        )
+        return live, ex, sc, ha, fx, live & (~smask) & (~ex)
+
+    elive, excl, sat_c, halo, fixed_excl, elig = _select_sky(epq)
+    strap_fallback = False
+    wanted = max(
+        _STRAP_FALLBACK_MIN_PIXELS, _PIXELS_PER_COEFFICIENT * n_basis_for_order(req)
+    )
+    if epq_strap is not None and int(np.count_nonzero(elig)) < wanted:
+        alt = _select_sky(epq_strap)
+        n_alt, n_now = int(np.count_nonzero(alt[5])), int(np.count_nonzero(elig))
+        if n_alt > n_now:
+            elive, excl, sat_c, halo, fixed_excl, elig = alt
+            strap_fallback = True
+            warnings.warn(
+                f"Only {n_now} sky pixels lie outside the strap columns (wanted "
+                f"{wanted}); admitting STRAP_COL pixels as sky, giving {n_alt}. "
+                "Strap columns respond a few per cent differently from normal ones, "
+                "so the background is uncertain at that level.",
+                UserWarning, stacklevel=3,
+            )
     nl = int(np.count_nonzero(elive))
     if nl < min_s:
         raise ValueError(f"Insufficient finite background pixels ({nl} < {min_s}).")
-
-    excl, sat_c, halo, fixed_excl = _build_saturated_exclusion_mask(
-        u_cube, pixel_quality, exclusion_radius=exclusion_radius,
-        wcs=wcs, target_coords=target_coords,
-        sky_candidates=elive & (~smask), eps_sky=eps_sky,
-    )
-    elig = elive & (~smask) & (~excl)
     min_r = (
         min_s if allow_downgrade else max(_MIN_SURVIVING_PIXELS, n_basis_for_order(req))
     )
@@ -1135,7 +1167,8 @@ def build_background_mask(
             UserWarning, stacklevel=3,
         )
         return BackgroundMaskResult(
-            fbm, smask, excl, req, (0, 0), 1.0, None, None, None, halo
+            fbm, smask, excl, req, (0, 0), 1.0, None, None, None, halo,
+            strap_fallback=strap_fallback,
         )
 
     cq10 = np.full(n_cad, np.nan, dtype=np.float64)
@@ -1201,5 +1234,6 @@ def build_background_mask(
             UserWarning, stacklevel=3,
         )
     return BackgroundMaskResult(
-        fm, smask, excl, req, eff, kap, mimg, p0s, ssig, halo, cap_note
+        fm, smask, excl, req, eff, kap, mimg, p0s, ssig, halo, cap_note,
+        strap_fallback,
     )

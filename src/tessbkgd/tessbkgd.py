@@ -135,6 +135,7 @@ class BackgroundDiagnostics:
     coeffs_raw: np.ndarray | None = None  # per-cadence fit, before temporal smoothing
     order_cap_note: str | None = None
     sky_level: float | None = None
+    strap_fallback: bool = False  # STRAP_COL pixels were admitted as sky
 
     def plot(self, tpf: Any, **kwargs: Any) -> Any:
         """Render the 4-panel diagnostic figure via ``plot_diagnostics``."""
@@ -554,6 +555,7 @@ def _solve_and_diagnose(
         sol.tau_scale, sol.n_valid_pixels, sol.n_tukey_inliers, sol.used_huber_fallback,
         was_sub, r_c, mres.dark_median_image, smear_chol,
         halo=mres.halo, temporal=temporal, coeffs_raw=sol.coeffs,
+        strap_fallback=mres.strap_fallback,
         order_cap_note=mres.order_cap_note,
     )
 
@@ -834,6 +836,8 @@ def _write_tessbkgd_header_cards(
             h["TBSKYN"] = (int(r.size), "number of sky pixels used")
             h["TBSKYR0"] = (float(r.min()), "[pix] nearest sky pixel to the star")
             h["TBSKYR1"] = (float(r.max()), "[pix] furthest sky pixel from the star")
+    if diag.strap_fallback:
+        h["TBSTRAP"] = (True, "STRAP_COL pixels admitted as sky (too few others)")
     if diag.order_cap_note:
         h["TBORDCAP"] = (diag.order_cap_note[:60], "order cap applied")
     t = diag.temporal
