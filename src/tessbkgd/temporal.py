@@ -207,8 +207,9 @@ def find_straylight_episodes(
 
     The quiet sky changes by a small fraction of an e/s per cadence (the scatter of
     the step is just the measurement noise), while an episode shows several steps
-    of tens of e/s.  An episode is a cluster of at least ``_MIN_JUMPS`` steps larger
-    than ``_RATE_SIGMA`` times the robust scatter of all steps, padded by
+    of tens of e/s, up and down.  An episode is a cluster of at least ``_MIN_JUMPS``
+    steps larger than ``_RATE_SIGMA`` times the robust scatter of all steps, with
+    steps of both signs (a smooth one-way ramp is not one), padded by
     ``_PAD_DAYS``, and then grown over the neighbouring cadences whose level is
     still ``_LEVEL_SIGMA`` robust sigmas away from the quiet running median.  A single
     outlier makes two steps, so it is left to the innovation gate instead.
@@ -230,20 +231,27 @@ def find_straylight_episodes(
 
     # Steps between neighbouring cadences (not across gaps).
     contiguous = (dts > 0) & (dts <= 1.5 * dt_med)
-    step = np.abs(np.diff(y, axis=0))
-    sig_step = np.array([_robust_sigma(step[contiguous, k]) for k in range(y.shape[1])])
-    sig_step = np.where(sig_step > 0.0, sig_step, np.inf)
-    jump = contiguous & np.any(step > _RATE_SIGMA * sig_step, axis=1)
+    step = np.diff(y, axis=0)
+    sig_step = np.array(
+        [_robust_sigma(step[contiguous, k]) for k in range(y.shape[1])]
+    )
+    thr = _RATE_SIGMA * np.where(sig_step > 0.0, sig_step, np.inf)
+    up = contiguous & np.any(step > thr, axis=1)
+    down = contiguous & np.any(-step > thr, axis=1)
+    jump = up | down
     if int(np.count_nonzero(jump)) < _MIN_JUMPS:
         return out
 
-    # Cluster the steps in time; keep clusters with enough steps.
+    # Cluster the steps in time; keep clusters with enough steps that go both up
+    # and down.  (A one-way ramp is smooth enough for the prior to follow.)
     tj = 0.5 * (t[:-1] + t[1:])[jump]
+    uj, dj = up[jump], down[jump]
     cluster = np.concatenate([[0], np.cumsum(np.diff(tj) > _MERGE_DAYS)])
     ep = np.zeros(idx.size, bool)
     for c in np.unique(cluster):
-        tc = tj[cluster == c]
-        if tc.size >= _MIN_JUMPS:
+        sel = cluster == c
+        if sel.sum() >= _MIN_JUMPS and uj[sel].any() and dj[sel].any():
+            tc = tj[sel]
             ep |= (t >= tc.min() - _PAD_DAYS) & (t <= tc.max() + _PAD_DAYS)
     if not np.any(ep):
         return out

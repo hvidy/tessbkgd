@@ -61,10 +61,11 @@ def make_scene(
     cube = mean + rng.normal(size=mean.shape) * sigma
 
     pq = np.zeros((NY, NX), dtype=np.uint16)
+    # Pixels that can never serve as sky (off the detector, or under a neighbour).
     for cols in (slice(0, 7), slice(18, NX)):
-        pq[:, cols] |= np.uint16(PixelQuality.STRAP_COL)
+        pq[:, cols] |= np.uint16(PixelQuality.SMEAR_UNRESOLVED)
     for lo, hi in bad_rows:
-        pq[lo : hi + 1] |= np.uint16(PixelQuality.STRAP_COL)
+        pq[lo : hi + 1] |= np.uint16(PixelQuality.SMEAR_UNRESOLVED)
     pq[bleed] |= np.uint16(PixelQuality.SAT_BLEED)
     return {
         "t": t, "cube": cube, "sky": sky, "pq": pq, "r": r, "ramp": ramp,
