@@ -45,6 +45,7 @@ from .solver import (
     solve_chebyshev_background,
 )
 from .temporal import (
+    DETECTED_STRAYLIGHT_BIT,
     STRAYLIGHT_QUALITY_BITS,
     TemporalPriorResult,
     smooth_coefficients,
@@ -847,6 +848,10 @@ def _write_tessbkgd_header_cards(
             h["TBTPN"] = (int(t.n_fit), "cadences used in the temporal fit")
             h["TBTPGATE"] = (int(t.gated.sum()), "cadences gated as outliers")
             h["TBTPFLAG"] = (int(t.flagged.sum()), "stray-light cadences kept raw")
+            if t.detected is not None:
+                h["TBTPDET"] = (
+                    int(t.detected.sum()), "of which found in the data (QUALITY 4096)"
+                )
             for i in range(len(t.amplitude)):
                 h[f"TBAMP{i + 1:02d}"] = (
                     float(t.amplitude[i]), f"Matern amplitude, coeff {i + 1}"
@@ -856,6 +861,25 @@ def _write_tessbkgd_header_cards(
                 )
         else:
             h["TBTPNOTE"] = (str(t.reason)[:60], "why the temporal prior was skipped")
+
+
+def _flag_straylight_in_quality(
+    hdul: fits.HDUList, diag: BackgroundDiagnostics
+) -> None:
+    """Set the scattered-light bit (4096) in QUALITY on episodes found in the data.
+
+    There the background is not a smooth spatially constant sky, so the light curve
+    should not trust it; downstream code can drop them with the usual QUALITY mask.
+    """
+    t = diag.temporal
+    if t is None or t.detected is None or not np.any(t.detected):
+        return
+    data = hdul[1].data
+    names = {n.upper(): n for n in (data.names or ())}
+    if "QUALITY" not in names or data[names["QUALITY"]].shape[0] != t.detected.size:
+        return
+    col = data[names["QUALITY"]]
+    col[t.detected] = col[t.detected] | col.dtype.type(DETECTED_STRAYLIGHT_BIT)
 
 
 def _construct_clean_tpf(
@@ -907,6 +931,7 @@ def subtract_background(
         source_mask=diag.source_mask if np.any(diag.source_mask) else None,
     )
     _write_tessbkgd_header_cards(nh, diag)
+    _flag_straylight_in_quality(nh, diag)
     out = _construct_clean_tpf(tpf, nh)
     return (out, diag) if return_diagnostics else out
 
@@ -973,6 +998,7 @@ class bkgd_tpf(lk.TessTargetPixelFile):
             source_mask=diag.source_mask if np.any(diag.source_mask) else None,
         )
         _write_tessbkgd_header_cards(hdul, diag)
+        _flag_straylight_in_quality(hdul, diag)
         _sync_tpf_meta(self, hdul)
         out = Quantity(hdul[1].data["FLUX_BKG"][gm], unit=self._column_unit("FLUX"))
         return out, diag.bkg_mask

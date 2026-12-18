@@ -14,8 +14,13 @@ Time steps may be uneven, so gaps just mean longer steps.
   that coefficient's marginal variance (the diagonal of ``R_t``).
 * Cadences whose one-step-ahead innovation exceeds ``gate_sigma`` are treated as
   missing in a second pass.
-* Cadences with the stray-light quality bits are kept out of the fit and out of
-  the smoother; they keep their own per-cadence estimate.
+* Stray-light cadences are kept out of the fit and out of the smoother; they keep
+  their own per-cadence estimate.  They are the cadences with the TESS stray-light
+  quality bits plus episodes found in the data (``find_straylight_episodes``):
+  during scattered-light episodes the sky changes by tens of e/s per cadence, where
+  the quiet sky changes by well under 1 e/s, and a spatially constant background
+  is not a good model.  Fitting the hyperparameters on these episodes would make
+  the prior far too loose for the quiet 96 per cent of the data.
 * The final joint smoother uses the full ``R_t`` and returns the posterior mean
   and covariance of the coefficients, which replace the per-cadence values.
 """
@@ -28,15 +33,27 @@ from dataclasses import dataclass
 import jax
 import jax.numpy as jnp
 import numpy as np
+from scipy.ndimage import label, median_filter
 from scipy.optimize import minimize
 
 from ._precision import in_float64
 from .solver import _psd_lower_cholesky_batch
 
 STRAYLIGHT_QUALITY_BITS = 2048 | 4096  # TESS "Straylight" and "Straylight2"
+DETECTED_STRAYLIGHT_BIT = 4096  # set in QUALITY on episodes found in the data
 _SQRT3 = math.sqrt(3.0)
 _MAX_FIT_POINTS = 4000  # hyperparameters are fitted on at most this many cadences
 _LOG_SIGMA_BOUNDS = (math.log(1e-3), math.log(1e3))  # in units of the data scatter
+
+# Stray-light episode detection (all thresholds are in robust sigmas of the quiet
+# data, so they scale with the noise of the stamp):
+_RATE_SIGMA = 8.0  # a cadence-to-cadence step this many sigma above the typical step
+_MIN_JUMPS = 3  # an episode needs at least this many such steps (a single spike has 2)
+_MERGE_DAYS = 1.0 / 24.0  # steps closer than this belong to one episode
+_PAD_DAYS = 1.0 / 48.0  # flag this much either side of an episode
+_LEVEL_SIGMA = 8.0  # episode tails: level this far above the quiet baseline
+_BASELINE_DAYS = 1.0  # running-median window of the quiet baseline
+_MAX_FLAGGED_FRACTION = 0.3  # more than this is not "episodes": do not trust it
 
 
 @dataclass(frozen=True)
@@ -53,6 +70,7 @@ class TemporalPriorResult:
     gated: np.ndarray  # (T,) rejected by the innovation gate
     flagged: np.ndarray  # (T,) stray light: kept the per-cadence estimate
     n_fit: int = 0
+    detected: np.ndarray | None = None  # (T,) flagged by the data, not by QUALITY
 
 
 # --------------------------------------------------------------------------
@@ -163,6 +181,96 @@ def _smooth_joint(y, r, obs, dt, sig, lam):
 
 
 # --------------------------------------------------------------------------
+# Stray-light episodes
+# --------------------------------------------------------------------------
+def _robust_sigma(x: np.ndarray) -> float:
+    x = x[np.isfinite(x)]
+    if x.size == 0:
+        return 0.0
+    return float(1.482602218505602 * np.median(np.abs(x - np.median(x))))
+
+
+def _quiet_baseline(y: np.ndarray, t: np.ndarray, quiet: np.ndarray, dt_med: float):
+    """Running median of the quiet cadences (``_BASELINE_DAYS`` wide), per column."""
+    n = max(3, int(round(_BASELINE_DAYS / dt_med)) | 1)
+    base = np.empty_like(y)
+    for k in range(y.shape[1]):
+        filled = np.interp(t, t[quiet], y[quiet, k])  # bridge the flagged stretches
+        base[:, k] = median_filter(filled, size=min(n, y.shape[0]), mode="nearest")
+    return base
+
+
+def find_straylight_episodes(
+    coeffs: np.ndarray, time: np.ndarray, usable: np.ndarray
+) -> np.ndarray:
+    """Cadences inside scattered-light episodes, found from the coefficients alone.
+
+    The quiet sky changes by a small fraction of an e/s per cadence (the scatter of
+    the step is just the measurement noise), while an episode shows several steps
+    of tens of e/s.  An episode is a cluster of at least ``_MIN_JUMPS`` steps larger
+    than ``_RATE_SIGMA`` times the robust scatter of all steps, padded by
+    ``_PAD_DAYS``, and then grown over the neighbouring cadences whose level is
+    still ``_LEVEL_SIGMA`` robust sigmas away from the quiet running median.  A single
+    outlier makes two steps, so it is left to the innovation gate instead.
+
+    ``coeffs`` is ``(T, P)``, ``time`` is increasing, ``usable`` marks cadences
+    that may be examined.  Returns a boolean ``(T,)`` array (all False when the
+    data are too short or when more than ``_MAX_FLAGGED_FRACTION`` would be flagged).
+    """
+    n = coeffs.shape[0]
+    out = np.zeros(n, bool)
+    idx = np.flatnonzero(usable)
+    if idx.size < 20:
+        return out
+    t, y = time[idx], coeffs[idx]
+    dts = np.diff(t)
+    dt_med = float(np.median(dts[dts > 0])) if np.any(dts > 0) else 0.0
+    if dt_med <= 0.0:
+        return out
+
+    # Steps between neighbouring cadences (not across gaps).
+    contiguous = (dts > 0) & (dts <= 1.5 * dt_med)
+    step = np.abs(np.diff(y, axis=0))
+    sig_step = np.array([_robust_sigma(step[contiguous, k]) for k in range(y.shape[1])])
+    sig_step = np.where(sig_step > 0.0, sig_step, np.inf)
+    jump = contiguous & np.any(step > _RATE_SIGMA * sig_step, axis=1)
+    if int(np.count_nonzero(jump)) < _MIN_JUMPS:
+        return out
+
+    # Cluster the steps in time; keep clusters with enough steps.
+    tj = 0.5 * (t[:-1] + t[1:])[jump]
+    cluster = np.concatenate([[0], np.cumsum(np.diff(tj) > _MERGE_DAYS)])
+    ep = np.zeros(idx.size, bool)
+    for c in np.unique(cluster):
+        tc = tj[cluster == c]
+        if tc.size >= _MIN_JUMPS:
+            ep |= (t >= tc.min() - _PAD_DAYS) & (t <= tc.max() + _PAD_DAYS)
+    if not np.any(ep):
+        return out
+
+    # Grow over the tails that are still far from the quiet level.
+    for _ in range(2):
+        quiet = ~ep
+        if np.count_nonzero(quiet) < 20:
+            return out
+        base = _quiet_baseline(y, t, quiet, dt_med)
+        res = y - base
+        sig = np.array([_robust_sigma(res[quiet, k]) for k in range(y.shape[1])])
+        sig = np.where(sig > 0.0, sig, np.inf)
+        far = np.any(np.abs(res) > _LEVEL_SIGMA * sig, axis=1)
+        lab, _ = label(far | ep)
+        touching = np.unique(lab[ep])
+        grown = np.isin(lab, touching[touching > 0])
+        if np.array_equal(grown, ep):
+            break
+        ep = grown
+    if np.count_nonzero(ep) > _MAX_FLAGGED_FRACTION * idx.size:
+        return out
+    out[idx[ep]] = True
+    return out
+
+
+# --------------------------------------------------------------------------
 # NumPy glue
 # --------------------------------------------------------------------------
 def _fit_one(y, r, obs, dt, ell_lo, ell_hi, span):
@@ -202,18 +310,21 @@ def smooth_coefficients(
 
     ``usable`` marks cadences allowed to act as measurements (default: all with
     finite coefficients); ``flagged`` marks stray-light cadences, which are not
-    smoothed and keep their input values.
+    smoothed and keep their input values.  Stray-light episodes found in the data
+    are added to them: ``result.flagged`` is the union and ``result.detected`` the
+    part that only the data revealed.
     """
     y_in = np.asarray(coeffs, dtype=np.float64)
     n, p = y_in.shape
     flagged = np.zeros(n, bool) if flagged is None else np.asarray(flagged, bool)
     chol_in = np.asarray(chol, dtype=np.float64)
+    detected = np.zeros(n, bool)
 
     def skip(reason: str, used=None) -> TemporalPriorResult:
         z = np.zeros(n, bool)
         return TemporalPriorResult(
             False, reason, y_in, chol_in, np.full(p, np.nan), np.full(p, np.nan),
-            z if used is None else used, z.copy(), flagged, 0,
+            z if used is None else used, z.copy(), flagged, 0, detected,
         )
 
     if time is None:
@@ -232,6 +343,10 @@ def smooth_coefficients(
     ok &= np.all(np.diagonal(cov, axis1=1, axis2=2) > 0.0, axis=1)
     if usable is not None:
         ok &= np.asarray(usable, bool)
+    quality_flagged = flagged
+    examine = ok & ~quality_flagged
+    detected = find_straylight_episodes(y_in, t, examine) & ~quality_flagged
+    flagged = quality_flagged | detected
     meas = ok & ~flagged
     if int(np.count_nonzero(meas)) < min_cadences:
         return skip(f"fewer than {min_cadences} usable cadences", meas)
@@ -294,5 +409,5 @@ def smooth_coefficients(
     new_chol[flagged] = chol_in[flagged]
     return TemporalPriorResult(
         True, "ok", mean, new_chol, sig * scale, ell, obs, gated, flagged,
-        int(np.count_nonzero(obs)),
+        int(np.count_nonzero(obs)), detected,
     )
