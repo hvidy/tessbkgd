@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.metadata
 import tomllib
 from pathlib import Path
 
+import astropy.units as u
 import lightkurve as lk
 import numpy as np
 import pytest
@@ -26,6 +28,7 @@ from tessbkgd._contract import (
     read_bkgsub_state,
     read_smear_err,
     resolve_cache_dir,
+    write_lightcurve_fits,
     write_tessbkgd_provenance,
 )
 from tessbkgd.masking import (
@@ -651,8 +654,8 @@ def test_tbkg02_tiny_2x2_pure_sky_cutout_downgrades_cleanly() -> None:
 def test_tbkg03_version_changelog_and_sdist_config(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify [TBKG-03] version 2.0.1, CHANGELOG.md, and sdist exclusions."""
-    assert tessbkgd.__version__ == "2.0.1"
+    """Verify [TBKG-03] version 2.0.2, CHANGELOG.md, and sdist exclusions."""
+    assert tessbkgd.__version__ == "2.0.2"
 
     repo_root = Path(__file__).resolve().parents[1]
     pyproject_path = repo_root / "pyproject.toml"
@@ -660,6 +663,7 @@ def test_tbkg03_version_changelog_and_sdist_config(
 
     assert changelog_path.is_file()
     changelog_text = changelog_path.read_text(encoding="utf-8")
+    assert "## [2.0.2] - 2026-12-17" in changelog_text
     assert "## [2.0.1] - 2026-11-20" in changelog_text
     assert "## [2.0.0] - 2026-11-14" in changelog_text
     assert "HALOCVER = 1" in changelog_text
@@ -667,7 +671,7 @@ def test_tbkg03_version_changelog_and_sdist_config(
 
     with pyproject_path.open("rb") as fh:
         cfg = tomllib.load(fh)
-    assert cfg["project"]["version"] == "2.0.1"
+    assert cfg["project"]["version"] == "2.0.2"
     sdist_excl = cfg["tool"]["hatch"]["build"]["targets"]["sdist"]["exclude"]
     for pattern in ("notebooks/*", "*.ipynb", "*.fits"):
         assert pattern in sdist_excl
@@ -1103,3 +1107,38 @@ def test_cr3_estimate_cadence_sky_sigma_perigee_glare_and_leading_nan() -> None:
     est_nan_no_err = _estimate_cadence_sky_sigma(u_nan, None)
     assert est_nan_with_err == pytest.approx(dark_sigma, rel=0.05)
     assert 0.15 <= est_nan_no_err <= 0.35
+
+
+def test_v202_contract_sha256_and_write_lightcurve_fits_smearmod(
+    tmp_path: Path,
+) -> None:
+    """Verify canonical _contract.py SHA-256 and SMEARMOD FITS round-trip."""
+    contract_path = Path(tessbkgd._contract.__file__)
+    digest = hashlib.sha256(contract_path.read_bytes()).hexdigest()
+    assert digest == (
+        "787cb310235d8e9c1ad4a96f9c916e62f82fbcebaf4372ee0a4c574d746b2dea"
+    )
+    assert len(contract_path.read_text(encoding="utf-8").splitlines()) == 696
+
+    lc = lk.TessLightCurve(
+        time=np.linspace(1500.0, 1502.0, 8),
+        flux=np.linspace(100.0, 107.0, 8) * (u.electron / u.s),
+        flux_err=np.full(8, 0.5) * (u.electron / u.s),
+        meta={
+            "BKGSUB": True,
+            "BKG_ORD": 1,
+            "SMEARMOD": "sub_col_median",
+        },
+    )
+    out_fits = tmp_path / "lc_smearmod.fits"
+    written = write_lightcurve_fits(lc, out_fits)
+    assert written == out_fits
+
+    with fits.open(out_fits) as hdul:
+        assert hdul[0].header["HALOCVER"] == HALOCVER
+        assert hdul[0].header["BKGSUB"] is True
+        assert hdul[0].header["BKG_ORD"] == 1
+        assert hdul[0].header["SMEARMOD"] == "sub_col_median"
+
+    reloaded = lk.read(str(out_fits))
+    assert reloaded.meta["SMEARMOD"] == "sub_col_median"
