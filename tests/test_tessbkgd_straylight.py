@@ -182,10 +182,11 @@ def test_quality_bit_4096_is_set_in_the_product() -> None:
 def _make_2min_earthshine_tpf(
     *,
     n_raw: int = 1000,
+    dt: float = 1.0 / 720.0,
     seed: int = 11,
     episodes: tuple[tuple[int, int, float], ...] = (),
 ):
-    """Build a 2-min synthetic TPF with quiet sky 143 +- 0.5 e-/s/px + episodes."""
+    """Build a synthetic TPF with quiet sky 143 +- 0.5 e-/s/px + episodes."""
     truth = make_synthetic_tpf(
         n_raw=n_raw,
         ny=12,
@@ -199,30 +200,32 @@ def _make_2min_earthshine_tpf(
     )
     tpf = truth.tpf
     rng = np.random.default_rng(seed)
-    dt = 1.0 / 720.0
     t = 3660.0 + dt * np.arange(n_raw, dtype=np.float64)
     tpf.hdu[1].data["TIME"][:] = t
 
     star = truth.star_raw[0]
     ny, nx = star.shape
     n_sky = int(truth.sky_pixel_mask.sum())
-    quiet_sky = 143.0 + 1.5 * np.sin(2.0 * np.pi * (t - t[0]) / 1.1)
+    span = max(float(t[-1] - t[0]), dt)
+    period = min(0.8 * span, 5.0)
+    quiet_sky = 143.0 + 1.5 * np.sin(2.0 * np.pi * (t - t[0]) / period)
     pix_sigma = 0.5 * np.sqrt(n_sky)
-    flux = (
-        star[None, :, :]
-        + quiet_sky[:, None, None]
-        + rng.normal(0.0, pix_sigma, size=(n_raw, ny, nx))
-    )
+    sky_true = quiet_sky.copy()
     for start, stop, peak in episodes:
         m = stop - start
         profile = np.sin(np.linspace(0.0, np.pi, m)) ** 1.2
-        flux[start:stop] += ((peak - 143.0) * profile)[:, None, None]
+        sky_true[start:stop] += (peak - 143.0) * profile
+    flux = (
+        star[None, :, :]
+        + sky_true[:, None, None]
+        + rng.normal(0.0, pix_sigma, size=(n_raw, ny, nx))
+    )
 
     tpf.hdu[1].data["FLUX"][:] = flux.astype(np.float32)
     tpf.hdu[1].data["FLUX_ERR"][:] = np.full(
         (n_raw, ny, nx), pix_sigma, dtype=np.float32
     )
-    return tpf
+    return tpf, sky_true
 
 
 def test_sirius_s87_37pct_earthshine_is_flagged_not_bailed_out() -> None:
@@ -233,8 +236,8 @@ def test_sirius_s87_37pct_earthshine_is_flagged_not_bailed_out() -> None:
         (420, 553, 640.0),
         (770, 870, 270.0),
     )
-    tpf_quiet = _make_2min_earthshine_tpf(n_raw=1000, seed=11, episodes=())
-    tpf_s87 = _make_2min_earthshine_tpf(n_raw=1000, seed=11, episodes=s87_episodes)
+    tpf_quiet, _ = _make_2min_earthshine_tpf(n_raw=1000, seed=11, episodes=())
+    tpf_s87, _ = _make_2min_earthshine_tpf(n_raw=1000, seed=11, episodes=s87_episodes)
 
     out_ref, diag_ref = subtract_background(
         tpf_quiet, order=0, halo_aware=False, return_diagnostics=True
@@ -256,6 +259,35 @@ def test_sirius_s87_37pct_earthshine_is_flagged_not_bailed_out() -> None:
         diag_s87.temporal.amplitude[0], diag_ref.temporal.amplitude[0], rtol=0.35
     )
 
+    # Also verify multi-orbit (20 d) smooth domes exercising the sliding 3 d baseline.
+    tpf_mo_ref, _ = _make_2min_earthshine_tpf(
+        n_raw=1000, dt=0.02, seed=13, episodes=()
+    )
+    # Four 1.8 d episodes = 360/1000 (36%), smooth slopes below rate threshold.
+    mo_episodes = (
+        (60, 150, 840.0),
+        (310, 400, 640.0),
+        (560, 650, 270.0),
+        (810, 900, 420.0),
+    )
+    tpf_mo, sky_mo = _make_2min_earthshine_tpf(
+        n_raw=1000, dt=0.02, seed=13, episodes=mo_episodes
+    )
+    _, diag_mo_ref = subtract_background(
+        tpf_mo_ref, order=0, halo_aware=False, return_diagnostics=True
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        out_mo, diag_mo = subtract_background(
+            tpf_mo, order=0, halo_aware=False, return_diagnostics=True
+        )
+    assert out_mo.hdu[1].header["TBTPDET"] >= 340
+    assert out_mo.hdu[1].header["TBTPBAIL"] is False
+    assert diag_mo.temporal is not None and diag_mo_ref.temporal is not None
+    assert diag_mo.temporal.amplitude[0] < 2.0 * diag_mo_ref.temporal.amplitude[0]
+    bkg_mo = np.median(out_mo.hdu[1].data["FLUX_BKG"], axis=(1, 2))
+    assert float(np.max(np.abs(bkg_mo - sky_mo))) < 5.0
+
 
 def test_over_50pct_glare_warns_and_caps_instead_of_silent_zero() -> None:
     """When >50% of usable cadences trigger, warn and cap to top 50% excess."""
@@ -266,7 +298,9 @@ def test_over_50pct_glare_warns_and_caps_instead_of_silent_zero() -> None:
         (540, 630, 800.0),
         (720, 815, 450.0),
     )
-    tpf = _make_2min_earthshine_tpf(n_raw=1000, seed=17, episodes=over50_episodes)
+    tpf, sky_true = _make_2min_earthshine_tpf(
+        n_raw=1000, seed=17, episodes=over50_episodes
+    )
     n_usable = int(np.count_nonzero(tpf.quality_mask))
 
     with pytest.warns(UserWarning, match="capping to top"):
@@ -281,6 +315,12 @@ def test_over_50pct_glare_warns_and_caps_instead_of_silent_zero() -> None:
     assert hdr["TBTPBAIL"] is True
     assert 0 < hdr["TBTPDET"] <= int(0.50 * n_usable)
     assert hdr["TBTPDET"] == int(diag.temporal.detected.sum())
+    # Background stays accurate on both quiet cadences and peak-glare cadences.
+    bkg_med = np.median(out.hdu[1].data["FLUX_BKG"], axis=(1, 2))
+    quiet_mask = sky_true < 150.0
+    peak_mask = sky_true > 300.0
+    assert float(np.median(np.abs(bkg_med[quiet_mask] - sky_true[quiet_mask]))) < 1.5
+    assert float(np.max(np.abs(bkg_med[peak_mask] - sky_true[peak_mask]))) < 5.0
 
 
 def test_halo_quality_sidecar_preserves_spoc_quality_untouched() -> None:
@@ -308,10 +348,11 @@ def test_halo_quality_sidecar_preserves_spoc_quality_untouched() -> None:
     assert out.hdu[1].header["TBTPDET"] == int(diag.temporal.detected.sum())
     assert out.hdu[1].header["TBTPBAIL"] is False
 
-    # Pre-existing HALO_QUALITY bits are preserved via bitwise OR on re-run.
+    # Pre-existing HALO_QUALITY bits are preserved, while stale HALO_STRAYLIGHT_BIT
+    # flags are cleared on idempotent re-runs.
     extra_bit = np.int32(1 << 17)
     existing = np.zeros(len(tpf.hdu[1].data), dtype=np.int32)
-    existing[5] = extra_bit
+    existing[5] = extra_bit | np.int32(HALO_STRAYLIGHT_BIT)  # stale straylight bit
     existing[125] = extra_bit
     new_col = fits.Column(name="HALO_QUALITY", format="J", array=existing)
     tpf.hdu[1] = fits.BinTableHDU.from_columns(
@@ -324,6 +365,30 @@ def test_halo_quality_sidecar_preserves_spoc_quality_untouched() -> None:
     hq2 = np.asarray(out2.hdu[1].data["HALO_QUALITY"])
     assert (hq2[5] & extra_bit) != 0 and (hq2[5] & HALO_STRAYLIGHT_BIT) == 0
     assert (hq2[125] & extra_bit) != 0 and (hq2[125] & HALO_STRAYLIGHT_BIT) != 0
+
+    # Re-running with temporal_prior=False clears stale HALO_STRAYLIGHT_BIT and
+    # removes stale TBTP* / TBAMP* header cards.
+    out3 = subtract_background(out2, temporal_prior=False, flag_target="halo_quality")
+    hq3 = np.asarray(out3.hdu[1].data["HALO_QUALITY"])
+    assert (hq3 & HALO_STRAYLIGHT_BIT).sum() == 0
+    assert (hq3[5] & extra_bit) != 0 and (hq3[125] & extra_bit) != 0
+    for stale_key in ("TBTPRIOR", "TBTPDET", "TBTPBAIL", "TBAMP01", "TBELL01"):
+        assert stale_key not in out3.hdu[1].header
+
+    # Narrow int16 HALO_QUALITY column is always promoted to 32-bit FITS 'J'.
+    tpf_narrow = make_synthetic_tpf(n_raw=60, mode="mundey_v2", seed=9).tpf
+    narrow_col = fits.Column(
+        name="HALO_QUALITY", format="I", array=np.zeros(60, dtype=np.int16)
+    )
+    tpf_narrow.hdu[1] = fits.BinTableHDU.from_columns(
+        fits.ColDefs([*tpf_narrow.hdu[1].columns, narrow_col]),
+        header=tpf_narrow.hdu[1].header.copy(),
+        name=tpf_narrow.hdu[1].name,
+    )
+    out_narrow = subtract_background(
+        tpf_narrow, temporal_prior=False, flag_target="halo_quality"
+    )
+    assert out_narrow.hdu[1].data["HALO_QUALITY"].dtype.itemsize == 4
 
 
 def test_flag_target_none_and_invalid_flag_target() -> None:
@@ -405,6 +470,46 @@ def test_find_straylight_episodes_edge_cases() -> None:
         find_straylight_episodes(const, t, ok, max_flagged_fraction=0.0)
     with pytest.raises(ValueError, match="max_flagged_fraction"):
         find_straylight_episodes(const, t, ok, max_flagged_fraction=1.5)
+
+    # Genuine flare ending 1 cadence before end of TPF is NOT discarded by ramp guard.
+    y_end = 140.0 + rng.normal(0.0, 0.4, size=(400, 1))
+    y_end[359:399, 0] += 100.0 * np.sin(np.linspace(0.0, np.pi, 40))
+    t400 = 1.0 + 0.0014 * np.arange(400)
+    det_end = find_straylight_episodes(y_end, t400, np.ones(400, bool))
+    assert det_end[365:395].all()
+
+    # Genuine flare on a strong secular zodiacal rise is NOT discarded by ramp guard.
+    t_zod = 1.0 + 0.02 * np.arange(1000)
+    y_zod = (
+        100.0
+        + 40.0 * (t_zod - t_zod[0]) / (t_zod[-1] - t_zod[0])
+        + rng.normal(0.0, 0.5, size=1000)
+    )[:, None]
+    y_zod[200:260, 0] += 300.0 * np.sin(np.linspace(0.0, np.pi, 60)) ** 1.2
+    det_zod = find_straylight_episodes(y_zod, t_zod, np.ones(1000, bool))
+    assert det_zod[205:255].all()
+
+
+def test_skipped_temporal_prior_keeps_header_provenance_synced() -> None:
+    """When detections leave < min_cadences, header still records TBTPDET/TBTPBAIL."""
+    # 55 usable cadences; injecting a 12-cadence episode leaves < 50 usable cadences.
+    truth = make_synthetic_tpf(
+        n_raw=55, mode="mundey_v2", quality_bad_indices=(), seed=4
+    )
+    tpf = truth.tpf
+    tpf.hdu[1].data["FLUX"][20:32] += EXCESS[:, None, None]
+    out, diag = subtract_background(
+        tpf, flag_target="halo_quality", return_diagnostics=True
+    )
+    assert diag.temporal is not None and not diag.temporal.applied
+    assert diag.temporal.detected is not None and diag.temporal.detected.any()
+    hdr = out.hdu[1].header
+    assert hdr["TBTPRIOR"] is False
+    assert "TBTPNOTE" in hdr
+    assert hdr["TBTPDET"] == int(diag.temporal.detected.sum())
+    assert hdr["TBTPBAIL"] is bool(diag.temporal.capped)
+    hq = np.asarray(out.hdu[1].data["HALO_QUALITY"])
+    assert int(((hq & HALO_STRAYLIGHT_BIT) != 0).sum()) == hdr["TBTPDET"]
 
 
 # ---------------------------------------------------------------- strap columns

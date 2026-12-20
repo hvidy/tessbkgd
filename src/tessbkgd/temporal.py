@@ -194,6 +194,23 @@ def _robust_sigma(x: np.ndarray) -> float:
     return float(1.482602218505602 * np.median(np.abs(x - np.median(x))))
 
 
+def _is_one_way_plateau(
+    level: np.ndarray, base: np.ndarray, lo: int, hi: int, thr_level: float
+) -> bool:
+    """True when a level run ended solely because ``base`` caught up to a plateau."""
+    if level.size - 1 - hi < _MIN_JUMPS:
+        return False
+    post = level[hi + 1 : hi + 1 + _MIN_JUMPS]
+    run_med = float(np.median(level[lo : hi + 1]))
+    post_med = float(np.median(post))
+    base_climb = float(base[hi + 1] - base[lo])
+    return (
+        base_climb > thr_level
+        and (run_med - post_med) <= thr_level
+        and float(np.min(post) - base[lo]) > thr_level
+    )
+
+
 def _quiet_baseline(level: np.ndarray, dt_med: float) -> np.ndarray:
     """Running lower quartile of the sky level (``_BASELINE_DAYS`` wide).
 
@@ -293,13 +310,7 @@ def find_straylight_episodes(
         thr_level = float(np.median(res)) + _LEVEL_SIGMA * sig_res
         high = _runs_at_least(res > thr_level, _MIN_JUMPS)
         for lo, hi in zip(*_run_edges(high), strict=True):
-            # Ignore a one-way step/ramp that only exited ``high`` because the
-            # running baseline caught up to the new plateau (sky never returned).
-            if (
-                hi < idx.size - 1
-                and int(np.count_nonzero(level[hi + 1 :] - base[lo] <= thr_level))
-                < _MIN_JUMPS
-            ):
+            if _is_one_way_plateau(level, base, int(lo), int(hi), thr_level):
                 continue
             ep |= (t >= t[lo] - pad) & (t <= t[hi] + pad)
 

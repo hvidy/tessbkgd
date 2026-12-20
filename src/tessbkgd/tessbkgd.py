@@ -825,11 +825,27 @@ def _write_subtracted_columns_into_hdulist(
     return hdul
 
 
+_TEMPORAL_HEADER_KEYS = (
+    "TBTPRIOR", "TBTPN", "TBTPGATE", "TBTPFLAG", "TBTPDET", "TBTPBAIL", "TBTPNOTE",
+)
+
+
+def _clear_temporal_header_cards(h: fits.Header) -> None:
+    """Remove stale temporal-prior cards before writing current-run provenance."""
+    for key in _TEMPORAL_HEADER_KEYS:
+        if key in h:
+            del h[key]
+    for key in list(h.keys()):
+        if key.startswith(("TBAMP", "TBELL")) and key[5:].isdigit():
+            del h[key]
+
+
 def _write_tessbkgd_header_cards(
     hdul: fits.HDUList, diag: BackgroundDiagnostics, *, flag_target: str = "quality"
 ) -> None:
     """Record the halo-aware sky selection and temporal prior in the PIXELS header."""
     h = hdul[1].header
+    _clear_temporal_header_cards(h)
     if diag.sky_level is not None:
         h["TBSKYLEV"] = (float(diag.sky_level), "[e/s/pix] user-supplied sky level")
         return
@@ -858,17 +874,17 @@ def _write_tessbkgd_header_cards(
         h["TBORDCAP"] = (diag.order_cap_note[:60], "order cap applied")
     t = diag.temporal
     if t is not None:
+        det_comment = {
+            "quality": "of which found in the data (QUALITY 4096)",
+            "halo_quality": "of which found in data (HALO_QUALITY 65536)",
+            "none": "of which found in the data (unwritten)",
+        }.get(flag_target, "of which found in the data")
         h["TBTPRIOR"] = (bool(t.applied), "temporal prior applied to background")
         if t.applied:
             h["TBTPN"] = (int(t.n_fit), "cadences used in the temporal fit")
             h["TBTPGATE"] = (int(t.gated.sum()), "cadences gated as outliers")
             h["TBTPFLAG"] = (int(t.flagged.sum()), "stray-light cadences kept raw")
             if t.detected is not None:
-                det_comment = {
-                    "quality": "of which found in the data (QUALITY 4096)",
-                    "halo_quality": "of which found in data (HALO_QUALITY 65536)",
-                    "none": "of which found in the data (unwritten)",
-                }.get(flag_target, "of which found in the data")
                 h["TBTPDET"] = (int(t.detected.sum()), det_comment)
             h["TBTPBAIL"] = (
                 bool(t.capped), "stray-light hit max_flagged_fraction cap"
@@ -882,6 +898,11 @@ def _write_tessbkgd_header_cards(
                 )
         else:
             h["TBTPNOTE"] = (str(t.reason)[:60], "why the temporal prior was skipped")
+            if t.detected is not None:
+                h["TBTPDET"] = (int(t.detected.sum()), det_comment)
+            h["TBTPBAIL"] = (
+                bool(t.capped), "stray-light hit max_flagged_fraction cap"
+            )
 
 
 def _flag_straylight_in_quality(
@@ -916,6 +937,9 @@ def _flag_straylight_in_quality(
         return
 
     # flag_target == "halo_quality": preserve SPOC QUALITY untouched.
+    # Clear stale HALO_STRAYLIGHT_BIT before OR-ing current detections so re-runs
+    # are idempotent while preserving all other HALO_QUALITY bits, and ensure a
+    # 32-bit FITS 'J' column width even when det is empty.
     n_raw = len(data)
     det = (
         t.detected
@@ -925,23 +949,26 @@ def _flag_straylight_in_quality(
     if "HALO_QUALITY" in names:
         col_name = names["HALO_QUALITY"]
         col = data[col_name]
-        if det is not None and np.any(det):
-            if col.dtype.kind in ("i", "u") and col.dtype.itemsize >= 4:
-                col[det] = col[det] | col.dtype.type(HALO_STRAYLIGHT_BIT)
-            else:
-                promoted = np.asarray(col, dtype=np.int32)
+        if col.dtype.kind in ("i", "u") and col.dtype.itemsize >= 4:
+            bit = col.dtype.type(HALO_STRAYLIGHT_BIT)
+            col[:] = col & ~bit
+            if det is not None and np.any(det):
+                col[det] = col[det] | bit
+        else:
+            promoted = np.asarray(col, dtype=np.int32) & ~np.int32(HALO_STRAYLIGHT_BIT)
+            if det is not None and np.any(det):
                 promoted[det] |= np.int32(HALO_STRAYLIGHT_BIT)
-                cols = [
-                    fits.Column(name=col_name, format="J", array=promoted)
-                    if c.name == col_name
-                    else c
-                    for c in hdul[1].columns
-                ]
-                hdul[1] = fits.BinTableHDU.from_columns(
-                    fits.ColDefs(cols),
-                    header=hdul[1].header.copy(),
-                    name=hdul[1].name or "PIXELS",
-                )
+            cols = [
+                fits.Column(name=col_name, format="J", array=promoted)
+                if c.name == col_name
+                else c
+                for c in hdul[1].columns
+            ]
+            hdul[1] = fits.BinTableHDU.from_columns(
+                fits.ColDefs(cols),
+                header=hdul[1].header.copy(),
+                name=hdul[1].name or "PIXELS",
+            )
         return
 
     arr = np.zeros(n_raw, dtype=np.int32)
