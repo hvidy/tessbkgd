@@ -18,11 +18,21 @@ import warnings
 
 import numpy as np
 import pytest
+from astropy.io import fits
 
 import tessbkgd.temporal as temporal_module
 from conftest import make_synthetic_tpf
-from tessbkgd import PixelQuality, estimate_background, subtract_background
-from tessbkgd.temporal import DETECTED_STRAYLIGHT_BIT, find_straylight_episodes
+from tessbkgd import (
+    BackgroundConfig,
+    PixelQuality,
+    estimate_background,
+    subtract_background,
+)
+from tessbkgd.temporal import (
+    DETECTED_STRAYLIGHT_BIT,
+    HALO_STRAYLIGHT_BIT,
+    find_straylight_episodes,
+)
 from test_tessbkgd_halo_prior import (
     N_CAD,
     NX,
@@ -104,7 +114,11 @@ def test_quiet_cadences_stay_smooth_and_episode_cadences_stay_honest(
     # before it come out much noisier.
     monkeypatch.setattr(
         temporal_module, "find_straylight_episodes",
-        lambda c, t, usable: np.zeros(c.shape[0], bool),
+        lambda c, t, usable, *, return_capped=False, **_: (
+            (np.zeros(c.shape[0], bool), False)
+            if return_capped
+            else np.zeros(c.shape[0], bool)
+        ),
     )
     est_blind, _ = fit(sc)
     quiet = np.arange(N_CAD) < 140
@@ -162,6 +176,235 @@ def test_quality_bit_4096_is_set_in_the_product() -> None:
     assert newly[ep].all() and newly.sum() == h["TBTPDET"] <= 12 + 6
     # Nothing else in QUALITY changed.
     np.testing.assert_array_equal(q & ~np.int32(DETECTED_STRAYLIGHT_BIT), q_before)
+    assert h["TBTPBAIL"] is False
+
+
+def _make_2min_earthshine_tpf(
+    *,
+    n_raw: int = 1000,
+    seed: int = 11,
+    episodes: tuple[tuple[int, int, float], ...] = (),
+):
+    """Build a 2-min synthetic TPF with quiet sky 143 +- 0.5 e-/s/px + episodes."""
+    truth = make_synthetic_tpf(
+        n_raw=n_raw,
+        ny=12,
+        nx=14,
+        mode="mundey_v2",
+        sky_base=143.0,
+        sky_grad_x=0.0,
+        sky_grad_y=0.0,
+        quality_bad_indices=(),
+        seed=seed,
+    )
+    tpf = truth.tpf
+    rng = np.random.default_rng(seed)
+    dt = 1.0 / 720.0
+    t = 3660.0 + dt * np.arange(n_raw, dtype=np.float64)
+    tpf.hdu[1].data["TIME"][:] = t
+
+    star = truth.star_raw[0]
+    ny, nx = star.shape
+    n_sky = int(truth.sky_pixel_mask.sum())
+    quiet_sky = 143.0 + 1.5 * np.sin(2.0 * np.pi * (t - t[0]) / 1.1)
+    pix_sigma = 0.5 * np.sqrt(n_sky)
+    flux = (
+        star[None, :, :]
+        + quiet_sky[:, None, None]
+        + rng.normal(0.0, pix_sigma, size=(n_raw, ny, nx))
+    )
+    for start, stop, peak in episodes:
+        m = stop - start
+        profile = np.sin(np.linspace(0.0, np.pi, m)) ** 1.2
+        flux[start:stop] += ((peak - 143.0) * profile)[:, None, None]
+
+    tpf.hdu[1].data["FLUX"][:] = flux.astype(np.float32)
+    tpf.hdu[1].data["FLUX_ERR"][:] = np.full(
+        (n_raw, ny, nx), pix_sigma, dtype=np.float32
+    )
+    return tpf
+
+
+def test_sirius_s87_37pct_earthshine_is_flagged_not_bailed_out() -> None:
+    """Three perigee Earthshine episodes occupying 37.3% must not silently bail out."""
+    # 140 + 133 + 100 = 373 / 1000 cadences (37.3%), peaking at 840, 640, 270 e-/s/px.
+    s87_episodes = (
+        (90, 230, 840.0),
+        (420, 553, 640.0),
+        (770, 870, 270.0),
+    )
+    tpf_quiet = _make_2min_earthshine_tpf(n_raw=1000, seed=11, episodes=())
+    tpf_s87 = _make_2min_earthshine_tpf(n_raw=1000, seed=11, episodes=s87_episodes)
+
+    out_ref, diag_ref = subtract_background(
+        tpf_quiet, order=0, halo_aware=False, return_diagnostics=True
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        out_s87, diag_s87 = subtract_background(
+            tpf_s87, order=0, halo_aware=False, return_diagnostics=True
+        )
+
+    assert out_ref.hdu[1].header["TBTPBAIL"] is False
+    hdr = out_s87.hdu[1].header
+    assert hdr["TBTPRIOR"] is True
+    assert hdr["TBTPDET"] >= 350
+    assert hdr["TBTPBAIL"] is False
+    assert diag_s87.temporal is not None and not diag_s87.temporal.capped
+    assert diag_ref.temporal is not None
+    np.testing.assert_allclose(
+        diag_s87.temporal.amplitude[0], diag_ref.temporal.amplitude[0], rtol=0.35
+    )
+
+
+def test_over_50pct_glare_warns_and_caps_instead_of_silent_zero() -> None:
+    """When >50% of usable cadences trigger, warn and cap to top 50% excess."""
+    over50_episodes = (
+        (40, 130, 600.0),
+        (200, 295, 700.0),
+        (370, 460, 500.0),
+        (540, 630, 800.0),
+        (720, 815, 450.0),
+    )
+    tpf = _make_2min_earthshine_tpf(n_raw=1000, seed=17, episodes=over50_episodes)
+    n_usable = int(np.count_nonzero(tpf.quality_mask))
+
+    with pytest.warns(UserWarning, match="capping to top"):
+        out, diag = subtract_background(
+            tpf, order=0, halo_aware=False, return_diagnostics=True
+        )
+
+    assert diag.temporal is not None
+    assert diag.temporal.applied is True
+    assert diag.temporal.capped is True
+    hdr = out.hdu[1].header
+    assert hdr["TBTPBAIL"] is True
+    assert 0 < hdr["TBTPDET"] <= int(0.50 * n_usable)
+    assert hdr["TBTPDET"] == int(diag.temporal.detected.sum())
+
+
+def test_halo_quality_sidecar_preserves_spoc_quality_untouched() -> None:
+    """flag_target='halo_quality' writes bit 65536 to HALO_QUALITY, leaving QUALITY."""
+    truth = make_synthetic_tpf(n_raw=200, mode="mundey_v2", seed=3)
+    tpf = truth.tpf
+    flux = tpf.hdu[1].data["FLUX"]
+    ep = slice(120, 132)
+    flux[ep] += EXCESS[:, None, None]
+    q_before = np.array(tpf.hdu[1].data["QUALITY"])
+
+    out, diag = subtract_background(
+        tpf,
+        config=BackgroundConfig(flag_target="halo_quality"),
+        return_diagnostics=True,
+    )
+    assert diag.temporal is not None and diag.temporal.detected is not None
+    np.testing.assert_array_equal(out.hdu[1].data["QUALITY"], q_before)
+    hq = np.asarray(out.hdu[1].data["HALO_QUALITY"])
+    assert hq.dtype.kind in ("i", "u") and hq.dtype.itemsize == 4
+    assert np.all((hq[ep] & HALO_STRAYLIGHT_BIT) != 0)
+    np.testing.assert_array_equal(
+        (hq & HALO_STRAYLIGHT_BIT) != 0, diag.temporal.detected
+    )
+    assert out.hdu[1].header["TBTPDET"] == int(diag.temporal.detected.sum())
+    assert out.hdu[1].header["TBTPBAIL"] is False
+
+    # Pre-existing HALO_QUALITY bits are preserved via bitwise OR on re-run.
+    extra_bit = np.int32(1 << 17)
+    existing = np.zeros(len(tpf.hdu[1].data), dtype=np.int32)
+    existing[5] = extra_bit
+    existing[125] = extra_bit
+    new_col = fits.Column(name="HALO_QUALITY", format="J", array=existing)
+    tpf.hdu[1] = fits.BinTableHDU.from_columns(
+        fits.ColDefs([*tpf.hdu[1].columns, new_col]),
+        header=tpf.hdu[1].header.copy(),
+        name=tpf.hdu[1].name,
+    )
+    out2 = subtract_background(tpf, flag_target="halo_quality")
+    np.testing.assert_array_equal(out2.hdu[1].data["QUALITY"], q_before)
+    hq2 = np.asarray(out2.hdu[1].data["HALO_QUALITY"])
+    assert (hq2[5] & extra_bit) != 0 and (hq2[5] & HALO_STRAYLIGHT_BIT) == 0
+    assert (hq2[125] & extra_bit) != 0 and (hq2[125] & HALO_STRAYLIGHT_BIT) != 0
+
+
+def test_flag_target_none_and_invalid_flag_target() -> None:
+    """flag_target='none' mutates neither column; invalid values raise ValueError."""
+    truth = make_synthetic_tpf(n_raw=200, mode="mundey_v2", seed=3)
+    tpf = truth.tpf
+    ep = slice(120, 132)
+    tpf.hdu[1].data["FLUX"][ep] += EXCESS[:, None, None]
+    q_before = np.array(tpf.hdu[1].data["QUALITY"])
+
+    out, diag = subtract_background(tpf, flag_target="none", return_diagnostics=True)
+    assert diag.temporal is not None and diag.temporal.detected is not None
+    assert diag.temporal.detected[ep].all()
+    np.testing.assert_array_equal(out.hdu[1].data["QUALITY"], q_before)
+    assert "HALO_QUALITY" not in (n.upper() for n in out.hdu[1].data.names)
+    assert out.hdu[1].header["TBTPDET"] == int(diag.temporal.detected.sum())
+    assert out.hdu[1].header["TBTPBAIL"] is False
+
+    with pytest.raises(ValueError, match="flag_target"):
+        BackgroundConfig(flag_target="invalid_target")
+    with pytest.raises(ValueError, match="flag_target"):
+        subtract_background(tpf, flag_target="invalid_target")
+
+
+def test_find_straylight_episodes_edge_cases() -> None:
+    """Zero-noise, short-series, and uncappable over-cap guards behave cleanly."""
+    # Constant / zero-noise series: zero detections, capped=False, zero warnings.
+    n = 200
+    t = 1.0 + (1.0 / 720.0) * np.arange(n)
+    const = np.full((n, 2), 140.0)
+    ok = np.ones(n, bool)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        det, capped = find_straylight_episodes(const, t, ok, return_capped=True)
+    assert not det.any() and capped is False
+
+    # Short time series (< 20 usable) and non-positive dt_med: silent all-False.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        det_s, cap_s = find_straylight_episodes(
+            const[:15], t[:15], ok[:15], return_capped=True
+        )
+        det_dt, cap_dt = find_straylight_episodes(
+            const, np.ones(n), ok, return_capped=True
+        )
+    assert not det_s.any() and cap_s is False
+    assert not det_dt.any() and cap_dt is False
+
+    # Over-cap with sig_res == 0 (flat level, jumpy coeff 1): warn, capped=True, empty.
+    rng = np.random.default_rng(5)
+    y_flat_lvl = np.zeros((300, 2))
+    y_flat_lvl[:, 0] = 140.0
+    y_flat_lvl[:, 1] = rng.normal(0.0, 0.2, size=300)
+    # Periodic spikes every 20 cadences (< _MERGE_DAYS = 30 cadences) on coeff 1.
+    for k in range(30, 270, 20):
+        y_flat_lvl[k : k + 3, 1] += np.array([20.0, -20.0, 20.0])
+    t300 = 1.0 + (1.0 / 720.0) * np.arange(300)
+    with pytest.warns(UserWarning, match="cannot rank"):
+        det_z, cap_z = find_straylight_episodes(
+            y_flat_lvl, t300, np.ones(300, bool), return_capped=True
+        )
+    assert not det_z.any() and cap_z is True
+
+    # Over-cap when max_count < _MIN_JUMPS: warn, capped=True, empty.
+    y_small_cap = 140.0 + rng.normal(0.0, 0.4, size=(100, 1))
+    y_small_cap[40:52, 0] += EXCESS
+    t100 = 1.0 + (1.0 / 720.0) * np.arange(100)
+    with pytest.warns(UserWarning, match="cannot rank"):
+        det_m, cap_m = find_straylight_episodes(
+            y_small_cap,
+            t100,
+            np.ones(100, bool),
+            max_flagged_fraction=0.02,
+            return_capped=True,
+        )
+    assert not det_m.any() and cap_m is True
+
+    with pytest.raises(ValueError, match="max_flagged_fraction"):
+        find_straylight_episodes(const, t, ok, max_flagged_fraction=0.0)
+    with pytest.raises(ValueError, match="max_flagged_fraction"):
+        find_straylight_episodes(const, t, ok, max_flagged_fraction=1.5)
 
 
 # ---------------------------------------------------------------- strap columns

@@ -28,6 +28,7 @@ Time steps may be uneven, so gaps just mean longer steps.
 from __future__ import annotations
 
 import math
+import warnings
 from dataclasses import dataclass
 
 import jax
@@ -41,6 +42,7 @@ from .solver import _psd_lower_cholesky_batch
 
 STRAYLIGHT_QUALITY_BITS = 2048 | 4096  # TESS "Straylight" and "Straylight2"
 DETECTED_STRAYLIGHT_BIT = 4096  # set in QUALITY on episodes found in the data
+HALO_STRAYLIGHT_BIT: int = 1 << 16  # 65536; non-colliding bit for HALO_QUALITY
 _SQRT3 = math.sqrt(3.0)
 _MAX_FIT_POINTS = 4000  # hyperparameters are fitted on at most this many cadences
 _LOG_SIGMA_BOUNDS = (math.log(1e-3), math.log(1e3))  # in units of the data scatter
@@ -54,7 +56,7 @@ _MERGE_CADENCES = 3  # ... or than this many cadences, if that is longer
 _PAD_DAYS = 1.0 / 48.0  # flag this much either side of an episode (>= 1 cadence)
 _LEVEL_SIGMA = 8.0  # level this far above the quiet baseline
 _BASELINE_DAYS = 3.0  # window of the running lower quartile (the quiet baseline)
-_MAX_FLAGGED_FRACTION = 0.3  # more than this is not "episodes": do not trust it
+_MAX_FLAGGED_FRACTION = 0.50  # cap flagged episodes at 50% of usable cadences
 
 
 @dataclass(frozen=True)
@@ -72,6 +74,7 @@ class TemporalPriorResult:
     flagged: np.ndarray  # (T,) stray light: kept the per-cadence estimate
     n_fit: int = 0
     detected: np.ndarray | None = None  # (T,) flagged by the data, not by QUALITY
+    capped: bool = False  # True when flagged fraction hit max_flagged_fraction
 
 
 # --------------------------------------------------------------------------
@@ -213,8 +216,13 @@ def _runs_at_least(mask: np.ndarray, n_min: int) -> np.ndarray:
 
 
 def find_straylight_episodes(
-    coeffs: np.ndarray, time: np.ndarray, usable: np.ndarray
-) -> np.ndarray:
+    coeffs: np.ndarray,
+    time: np.ndarray,
+    usable: np.ndarray,
+    *,
+    max_flagged_fraction: float = _MAX_FLAGGED_FRACTION,
+    return_capped: bool = False,
+) -> np.ndarray | tuple[np.ndarray, bool]:
     """Cadences inside scattered-light episodes, found from the coefficients alone.
 
     The quiet sky changes by a small fraction of an e/s per cadence (the scatter of
@@ -232,20 +240,30 @@ def find_straylight_episodes(
 
     Each flagged stretch is padded by ``_PAD_DAYS`` (at least one cadence).
     ``coeffs`` is ``(T, P)``, ``time`` is increasing and ``usable`` marks the
-    cadences that may be examined.  Returns a boolean ``(T,)`` array, all False when
-    the data are too short or when more than ``_MAX_FLAGGED_FRACTION`` would be
-    flagged (then the series is not "quiet with episodes").
+    cadences that may be examined.  Returns a boolean ``(T,)`` array (or
+    ``(mask, capped)`` when ``return_capped=True``).  When more than
+    ``max_flagged_fraction`` of usable cadences would be flagged, the mask is
+    capped to the ``floor(max_flagged_fraction * n_usable)`` highest-excess
+    flagged cadences with a ``UserWarning`` instead of silently returning all
+    False; it returns all False (still warning and setting ``capped=True``) only
+    when the cap is smaller than ``_MIN_JUMPS`` or the level residual has zero
+    robust scatter.
     """
+    if not (math.isfinite(max_flagged_fraction) and 0.0 < max_flagged_fraction <= 1.0):
+        raise ValueError(
+            f"max_flagged_fraction must be finite and in (0, 1], "
+            f"got {max_flagged_fraction!r}."
+        )
     n = coeffs.shape[0]
     out = np.zeros(n, bool)
     idx = np.flatnonzero(usable)
     if idx.size < 20:
-        return out
+        return (out, False) if return_capped else out
     t, y = time[idx], coeffs[idx]
     dts = np.diff(t)
     dt_med = float(np.median(dts[dts > 0])) if np.any(dts > 0) else 0.0
     if dt_med <= 0.0:
-        return out
+        return (out, False) if return_capped else out
     merge = max(_MERGE_DAYS, _MERGE_CADENCES * dt_med)
     pad = max(_PAD_DAYS, dt_med)
     ep = np.zeros(idx.size, bool)
@@ -268,17 +286,55 @@ def find_straylight_episodes(
 
     # Level: far above the quiet baseline of the sky level.
     level = y[:, 0]
-    res = level - _quiet_baseline(level, dt_med)
+    base = _quiet_baseline(level, dt_med)
+    res = level - base
     sig_res = _robust_sigma(res)
     if sig_res > 0.0:
-        high = _runs_at_least(res - np.median(res) > _LEVEL_SIGMA * sig_res, _MIN_JUMPS)
+        thr_level = float(np.median(res)) + _LEVEL_SIGMA * sig_res
+        high = _runs_at_least(res > thr_level, _MIN_JUMPS)
         for lo, hi in zip(*_run_edges(high), strict=True):
+            # Ignore a one-way step/ramp that only exited ``high`` because the
+            # running baseline caught up to the new plateau (sky never returned).
+            if (
+                hi < idx.size - 1
+                and int(np.count_nonzero(level[hi + 1 :] - base[lo] <= thr_level))
+                < _MIN_JUMPS
+            ):
+                continue
             ep |= (t >= t[lo] - pad) & (t <= t[hi] + pad)
 
-    if np.count_nonzero(ep) > _MAX_FLAGGED_FRACTION * idx.size:
-        return out
+    capped = False
+    n_ep = int(np.count_nonzero(ep))
+    max_count = int(math.floor(max_flagged_fraction * idx.size))
+    if n_ep > max_count:
+        capped = True
+        frac = n_ep / idx.size
+        if max_count >= _MIN_JUMPS and sig_res > 0.0:
+            ep_idx = np.flatnonzero(ep)
+            ep_res = np.where(np.isfinite(res[ep_idx]), res[ep_idx], -np.inf)
+            top = ep_idx[np.argsort(-ep_res, kind="stable")[:max_count]]
+            ep = np.zeros_like(ep)
+            ep[top] = True
+            warnings.warn(
+                f"Stray-light episode detector flagged {n_ep}/{idx.size} "
+                f"({frac:.1%}) usable cadences (> {max_flagged_fraction:.0%}); "
+                f"capping to top {max_count} highest-excess cadences.",
+                UserWarning,
+                stacklevel=2,
+            )
+        else:
+            ep[:] = False
+            warnings.warn(
+                f"Stray-light episode detector flagged {n_ep}/{idx.size} "
+                f"({frac:.1%}) usable cadences (> {max_flagged_fraction:.0%}), "
+                f"but cannot rank top {max_count} cadences "
+                f"(min {_MIN_JUMPS}, sig_res={sig_res:.3g}); "
+                "returning no detected stray-light episodes.",
+                UserWarning,
+                stacklevel=2,
+            )
     out[idx[ep]] = True
-    return out
+    return (out, capped) if return_capped else out
 
 
 def _run_edges(mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -336,12 +392,14 @@ def smooth_coefficients(
     flagged = np.zeros(n, bool) if flagged is None else np.asarray(flagged, bool)
     chol_in = np.asarray(chol, dtype=np.float64)
     detected = np.zeros(n, bool)
+    capped = False
 
     def skip(reason: str, used=None) -> TemporalPriorResult:
         z = np.zeros(n, bool)
         return TemporalPriorResult(
             False, reason, y_in, chol_in, np.full(p, np.nan), np.full(p, np.nan),
             z if used is None else used, z.copy(), flagged, 0, detected,
+            capped=capped,
         )
 
     if time is None:
@@ -362,7 +420,10 @@ def smooth_coefficients(
         ok &= np.asarray(usable, bool)
     quality_flagged = flagged
     examine = ok & ~quality_flagged
-    detected = find_straylight_episodes(y_in, t, examine) & ~quality_flagged
+    raw_detected, capped = find_straylight_episodes(
+        y_in, t, examine, return_capped=True
+    )
+    detected = raw_detected & ~quality_flagged
     flagged = quality_flagged | detected
     meas = ok & ~flagged
     if int(np.count_nonzero(meas)) < min_cadences:
@@ -426,5 +487,5 @@ def smooth_coefficients(
     new_chol[flagged] = chol_in[flagged]
     return TemporalPriorResult(
         True, "ok", mean, new_chol, sig * scale, ell, obs, gated, flagged,
-        int(np.count_nonzero(obs)), detected,
+        int(np.count_nonzero(obs)), detected, capped=capped,
     )

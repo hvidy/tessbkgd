@@ -46,10 +46,13 @@ from .solver import (
 )
 from .temporal import (
     DETECTED_STRAYLIGHT_BIT,
+    HALO_STRAYLIGHT_BIT,
     STRAYLIGHT_QUALITY_BITS,
     TemporalPriorResult,
     smooth_coefficients,
 )
+
+_VALID_FLAG_TARGETS = ("quality", "halo_quality", "none")
 
 _CANONICAL_RATE_UNITS = (
     u.Unit("electron / s"), u.Unit("ct / s"), u.Unit("adu / s"), u.Unit("photon / s"),
@@ -108,6 +111,17 @@ class BackgroundConfig:
     # Supply the sky (e/s per pixel, and its uncertainty) instead of fitting it.
     sky_level: float | None = None
     sky_level_err: float = 0.0
+    # Where to write data-detected stray-light flags in subtract_background():
+    # "quality" (OR 4096 into QUALITY), "halo_quality" (OR 65536 into HALO_QUALITY
+    # without mutating SPOC QUALITY), or "none" (diagnostics & header cards only).
+    flag_target: str = "quality"
+
+    def __post_init__(self) -> None:
+        if self.flag_target not in _VALID_FLAG_TARGETS:
+            raise ValueError(
+                f"flag_target must be one of {_VALID_FLAG_TARGETS!r}, "
+                f"got {self.flag_target!r}."
+            )
 
 
 @dataclass(frozen=True)
@@ -447,7 +461,7 @@ def _resolve_options(
     allow_downgrade: bool | None, verbose: bool | None,
     halo_aware: bool | None = None, eps_sky: float | None = None,
     temporal_prior: bool | None = None, sky_level: float | None = None,
-    sky_level_err: float | None = None,
+    sky_level_err: float | None = None, flag_target: str | None = None,
 ) -> BackgroundConfig:
     b = cfg if cfg is not None else BackgroundConfig()
     er = b.exclusion_radius if exclusion_radius is None else exclusion_radius
@@ -467,6 +481,7 @@ def _resolve_options(
         ),
         sky_level=b.sky_level if sky_level is None else sky_level,
         sky_level_err=b.sky_level_err if sky_level_err is None else sky_level_err,
+        flag_target=b.flag_target if flag_target is None else flag_target,
     )
 
 
@@ -811,7 +826,7 @@ def _write_subtracted_columns_into_hdulist(
 
 
 def _write_tessbkgd_header_cards(
-    hdul: fits.HDUList, diag: BackgroundDiagnostics
+    hdul: fits.HDUList, diag: BackgroundDiagnostics, *, flag_target: str = "quality"
 ) -> None:
     """Record the halo-aware sky selection and temporal prior in the PIXELS header."""
     h = hdul[1].header
@@ -849,9 +864,15 @@ def _write_tessbkgd_header_cards(
             h["TBTPGATE"] = (int(t.gated.sum()), "cadences gated as outliers")
             h["TBTPFLAG"] = (int(t.flagged.sum()), "stray-light cadences kept raw")
             if t.detected is not None:
-                h["TBTPDET"] = (
-                    int(t.detected.sum()), "of which found in the data (QUALITY 4096)"
-                )
+                det_comment = {
+                    "quality": "of which found in the data (QUALITY 4096)",
+                    "halo_quality": "of which found in data (HALO_QUALITY 65536)",
+                    "none": "of which found in the data (unwritten)",
+                }.get(flag_target, "of which found in the data")
+                h["TBTPDET"] = (int(t.detected.sum()), det_comment)
+            h["TBTPBAIL"] = (
+                bool(t.capped), "stray-light hit max_flagged_fraction cap"
+            )
             for i in range(len(t.amplitude)):
                 h[f"TBAMP{i + 1:02d}"] = (
                     float(t.amplitude[i]), f"Matern amplitude, coeff {i + 1}"
@@ -864,22 +885,74 @@ def _write_tessbkgd_header_cards(
 
 
 def _flag_straylight_in_quality(
-    hdul: fits.HDUList, diag: BackgroundDiagnostics
+    hdul: fits.HDUList, diag: BackgroundDiagnostics, *, flag_target: str = "quality"
 ) -> None:
-    """Set the scattered-light bit (4096) in QUALITY on episodes found in the data.
+    """Record data-detected stray-light episodes in QUALITY or HALO_QUALITY.
 
-    There the background is not a smooth spatially constant sky, so the light curve
-    should not trust it; downstream code can drop them with the usual QUALITY mask.
+    When ``flag_target="quality"`` (default), sets bit 4096 in ``QUALITY`` so
+    downstream code drops episodes with the usual mask.  When
+    ``flag_target="halo_quality"``, leaves SPOC ``QUALITY`` untouched and sets
+    ``HALO_STRAYLIGHT_BIT`` (65536) in a dedicated ``HALO_QUALITY`` (FITS ``J``)
+    sidecar column.  When ``flag_target="none"``, neither column is modified.
     """
+    if flag_target not in _VALID_FLAG_TARGETS:
+        raise ValueError(
+            f"flag_target must be one of {_VALID_FLAG_TARGETS!r}, got {flag_target!r}."
+        )
+    if flag_target == "none":
+        return
     t = diag.temporal
-    if t is None or t.detected is None or not np.any(t.detected):
-        return
     data = hdul[1].data
-    names = {n.upper(): n for n in (data.names or ())}
-    if "QUALITY" not in names or data[names["QUALITY"]].shape[0] != t.detected.size:
+    if data is None:
         return
-    col = data[names["QUALITY"]]
-    col[t.detected] = col[t.detected] | col.dtype.type(DETECTED_STRAYLIGHT_BIT)
+    names = {n.upper(): n for n in (data.names or ())}
+    if flag_target == "quality":
+        if t is None or t.detected is None or not np.any(t.detected):
+            return
+        if "QUALITY" not in names or data[names["QUALITY"]].shape[0] != t.detected.size:
+            return
+        col = data[names["QUALITY"]]
+        col[t.detected] = col[t.detected] | col.dtype.type(DETECTED_STRAYLIGHT_BIT)
+        return
+
+    # flag_target == "halo_quality": preserve SPOC QUALITY untouched.
+    n_raw = len(data)
+    det = (
+        t.detected
+        if (t is not None and t.detected is not None and t.detected.size == n_raw)
+        else None
+    )
+    if "HALO_QUALITY" in names:
+        col_name = names["HALO_QUALITY"]
+        col = data[col_name]
+        if det is not None and np.any(det):
+            if col.dtype.kind in ("i", "u") and col.dtype.itemsize >= 4:
+                col[det] = col[det] | col.dtype.type(HALO_STRAYLIGHT_BIT)
+            else:
+                promoted = np.asarray(col, dtype=np.int32)
+                promoted[det] |= np.int32(HALO_STRAYLIGHT_BIT)
+                cols = [
+                    fits.Column(name=col_name, format="J", array=promoted)
+                    if c.name == col_name
+                    else c
+                    for c in hdul[1].columns
+                ]
+                hdul[1] = fits.BinTableHDU.from_columns(
+                    fits.ColDefs(cols),
+                    header=hdul[1].header.copy(),
+                    name=hdul[1].name or "PIXELS",
+                )
+        return
+
+    arr = np.zeros(n_raw, dtype=np.int32)
+    if det is not None and np.any(det):
+        arr[det] |= np.int32(HALO_STRAYLIGHT_BIT)
+    new_col = fits.Column(name="HALO_QUALITY", format="J", array=arr)
+    hdul[1] = fits.BinTableHDU.from_columns(
+        fits.ColDefs([*hdul[1].columns, new_col]),
+        header=hdul[1].header.copy(),
+        name=hdul[1].name or "PIXELS",
+    )
 
 
 def _construct_clean_tpf(
@@ -901,7 +974,7 @@ def subtract_background(
     obs_time: Time | str | float | None = None, allow_downgrade: bool | None = None,
     halo_aware: bool | None = None, eps_sky: float | None = None,
     temporal_prior: bool | None = None, sky_level: float | None = None,
-    sky_level_err: float | None = None,
+    sky_level_err: float | None = None, flag_target: str | None = None,
     return_diagnostics: bool = False, verbose: bool | None = None,
 ) -> (
     lk.targetpixelfile.TargetPixelFile
@@ -913,7 +986,7 @@ def subtract_background(
         source_mag_limit=source_mag_limit, max_source_radius=max_source_radius,
         allow_downgrade=allow_downgrade, verbose=verbose,
         halo_aware=halo_aware, eps_sky=eps_sky, temporal_prior=temporal_prior,
-        sky_level=sky_level, sky_level_err=sky_level_err,
+        sky_level=sky_level, sky_level_err=sky_level_err, flag_target=flag_target,
     )
     sh, _, _, diag = _fit_tpf_background_core(
         tpf, cfg=cfg, mask=mask, catalog_table=catalog_table,
@@ -930,8 +1003,8 @@ def subtract_background(
         bkg_used_mask=diag.bkg_mask, bkg_order=diag.effective_order,
         source_mask=diag.source_mask if np.any(diag.source_mask) else None,
     )
-    _write_tessbkgd_header_cards(nh, diag)
-    _flag_straylight_in_quality(nh, diag)
+    _flag_straylight_in_quality(nh, diag, flag_target=cfg.flag_target)
+    _write_tessbkgd_header_cards(nh, diag, flag_target=cfg.flag_target)
     out = _construct_clean_tpf(tpf, nh)
     return (out, diag) if return_diagnostics else out
 
