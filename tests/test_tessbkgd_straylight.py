@@ -115,8 +115,10 @@ def test_quiet_cadences_stay_smooth_and_episode_cadences_stay_honest(
     # before it come out much noisier.
     monkeypatch.setattr(
         temporal_module, "find_straylight_episodes",
-        lambda c, t, usable, *, return_capped=False, **_: (
-            (np.zeros(c.shape[0], bool), False)
+        lambda c, t, usable, *, return_capped=False, return_raw=False, **_: (
+            (np.zeros(c.shape[0], bool), False, np.zeros(c.shape[0], bool))
+            if return_raw
+            else (np.zeros(c.shape[0], bool), False)
             if return_capped
             else np.zeros(c.shape[0], bool)
         ),
