@@ -117,6 +117,8 @@ def test_public_all_and_terminology_hygiene() -> None:
         "BackgroundConfig",
         "BackgroundDiagnostics",
         "BackgroundEstimate",
+        "DETECTED_STRAYLIGHT_BIT",
+        "HALO_STRAYLIGHT_BIT",
         "PixelQuality",
         "__version__",
         "bkgd_tpf",

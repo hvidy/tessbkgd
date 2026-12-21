@@ -2,6 +2,7 @@
 
 from ._contract import PixelQuality
 from .plotting import plot_diagnostics
+from .temporal import DETECTED_STRAYLIGHT_BIT, HALO_STRAYLIGHT_BIT
 from .tessbkgd import (
     BackgroundConfig,
     BackgroundDiagnostics,
@@ -17,6 +18,8 @@ __all__ = [
     "BackgroundConfig",
     "BackgroundDiagnostics",
     "BackgroundEstimate",
+    "DETECTED_STRAYLIGHT_BIT",
+    "HALO_STRAYLIGHT_BIT",
     "PixelQuality",
     "__version__",
     "bkgd_tpf",
