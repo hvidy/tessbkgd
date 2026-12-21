@@ -32,6 +32,7 @@ from tessbkgd.temporal import (
     DETECTED_STRAYLIGHT_BIT,
     HALO_STRAYLIGHT_BIT,
     find_straylight_episodes,
+    smooth_coefficients,
 )
 from test_tessbkgd_halo_prior import (
     N_CAD,
@@ -315,6 +316,12 @@ def test_over_50pct_glare_warns_and_caps_instead_of_silent_zero() -> None:
     assert hdr["TBTPBAIL"] is True
     assert 0 < hdr["TBTPDET"] <= int(0.50 * n_usable)
     assert hdr["TBTPDET"] == int(diag.temporal.detected.sum())
+    # The raw detection, the cap and the overflow are recorded, and the overflow is
+    # not hidden: raw = written + overflow, and the cap is the default 50 per cent.
+    assert hdr["TBTPMAX"] == 0.5
+    assert hdr["TBTPRAW"] > hdr["TBTPDET"]
+    assert hdr["TBTPOVER"] == hdr["TBTPRAW"] - hdr["TBTPDET"]
+    assert hdr["TBTPRAW"] == int(diag.temporal.raw_detected.sum())
     # Background stays accurate on both quiet cadences and peak-glare cadences.
     bkg_med = np.median(out.hdu[1].data["FLUX_BKG"], axis=(1, 2))
     quiet_mask = sky_true < 150.0
@@ -323,6 +330,163 @@ def test_over_50pct_glare_warns_and_caps_instead_of_silent_zero() -> None:
     assert float(np.max(np.abs(bkg_med[peak_mask] - sky_true[peak_mask]))) < 5.0
 
 
+def _glare_coefficients(
+    episodes: tuple[tuple[int, int, float], ...], n: int = 1000, seed: int = 23
+):
+    """Sky-level coefficient series: quiet 143 +- 0.5 e/s plus smooth glare domes."""
+    dt = 1.0 / 720.0
+    t = 3660.0 + dt * np.arange(n)
+    rng = np.random.default_rng(seed)
+    sky = 143.0 + 1.5 * np.sin(2.0 * np.pi * (t - t[0]) / min(0.8 * (n * dt), 5.0))
+    for start, stop, peak in episodes:
+        m = stop - start
+        sky[start:stop] += (peak - 143.0) * np.sin(np.linspace(0.0, np.pi, m)) ** 1.2
+    y = (sky + rng.normal(0.0, 0.5, size=n))[:, None]
+    chol = np.full((n, 1, 1), 0.5)
+    return y, chol, t, sky
+
+
+OVER_CAP_EPISODES = (
+    (40, 130, 600.0),
+    (200, 295, 700.0),
+    (370, 460, 500.0),
+    (540, 630, 800.0),
+    (720, 815, 450.0),
+)
+
+
+def test_glare_over_the_cap_is_kept_out_of_the_quiet_sky_fit() -> None:
+    """Detected glare that the cap leaves unflagged must not be smoothed as quiet sky.
+
+    The cap limits how many flags are written, not what is glare: the overflow is
+    excluded from the smoother's measurements (so the Matern amplitude and the
+    quiet-cadence smoothing do not depend on the cap) and keeps its own estimate.
+    """
+    y, chol, t, sky = _glare_coefficients(OVER_CAP_EPISODES)
+
+    # Cap of 30 per cent: about half the cadences are glare, so the cap bites.
+    with pytest.warns(UserWarning, match="capping to top"):
+        capped = smooth_coefficients(y, chol, t, max_flagged_fraction=0.30)
+    # Cap of 80 per cent: nothing is over it, every detected cadence is written.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        free = smooth_coefficients(y, chol, t, max_flagged_fraction=0.80)
+
+    assert capped.applied and free.applied
+    assert capped.capped and not free.capped
+    assert capped.max_flagged_fraction == 0.30 and free.max_flagged_fraction == 0.80
+    n = y.shape[0]
+    assert int(capped.detected.sum()) <= int(0.30 * n)
+    assert int(capped.raw_detected.sum()) > int(capped.detected.sum())
+    overflow = capped.raw_detected & ~capped.detected
+    assert overflow.any()
+
+    # Detection does not depend on the cap; only how much of it is written does.
+    np.testing.assert_array_equal(capped.raw_detected, free.raw_detected)
+    np.testing.assert_array_equal(free.detected, free.raw_detected)
+
+    # The overflow is not a measurement, and the fit is the same as without a cap.
+    assert not (capped.used & capped.raw_detected).any()
+    np.testing.assert_array_equal(capped.used, free.used)
+    np.testing.assert_allclose(capped.amplitude, free.amplitude, rtol=1e-6)
+    np.testing.assert_allclose(capped.timescale, free.timescale, rtol=1e-6)
+
+    # Overflow cadences keep their own estimate (the GP, which only knows the quiet
+    # sky, would put a few e/s on cadences that sit hundreds above it).
+    assert capped.flagged[overflow].all()
+    np.testing.assert_array_equal(capped.coeffs[overflow], y[overflow])
+    np.testing.assert_array_equal(capped.chol[overflow], chol[overflow])
+    np.testing.assert_allclose(capped.coeffs, free.coeffs, rtol=1e-6)
+
+
+def test_max_flagged_fraction_reaches_the_public_entry_points() -> None:
+    """``max_flagged_fraction`` works from the config, the keyword and the header."""
+    tpf, sky_true = _make_2min_earthshine_tpf(
+        n_raw=1000, seed=17, episodes=OVER_CAP_EPISODES
+    )
+    n_usable = int(np.count_nonzero(tpf.quality_mask))
+
+    with pytest.warns(UserWarning, match="capping to top"):
+        out_default, diag_default = subtract_background(
+            tpf, order=0, halo_aware=False, return_diagnostics=True
+        )
+    with pytest.warns(UserWarning, match="capping to top"):
+        out_cfg, diag_cfg = subtract_background(
+            tpf, order=0, halo_aware=False,
+            config=BackgroundConfig(max_flagged_fraction=0.30),
+            return_diagnostics=True,
+        )
+    with pytest.warns(UserWarning, match="capping to top"):
+        out_kw, diag_kw = subtract_background(
+            tpf, order=0, halo_aware=False, max_flagged_fraction=0.30,
+            return_diagnostics=True,
+        )
+
+    for out, diag, cap in (
+        (out_default, diag_default, 0.5),
+        (out_cfg, diag_cfg, 0.30),
+        (out_kw, diag_kw, 0.30),
+    ):
+        hdr = out.hdu[1].header
+        assert hdr["TBTPMAX"] == cap and diag.temporal.max_flagged_fraction == cap
+        assert hdr["TBTPBAIL"] is True
+        assert hdr["TBTPDET"] <= int(cap * n_usable)
+        assert hdr["TBTPOVER"] == hdr["TBTPRAW"] - hdr["TBTPDET"]
+        # No detected glare cadence is a measurement, written or not.
+        assert not (diag.temporal.used & diag.temporal.raw_detected).any()
+    # The detection is the same whatever the cap; a tighter cap writes fewer flags
+    # and leaves more of it as overflow.
+    assert out_cfg.hdu[1].header["TBTPRAW"] == out_default.hdu[1].header["TBTPRAW"]
+    assert out_kw.hdu[1].header["TBTPDET"] == out_cfg.hdu[1].header["TBTPDET"]
+    assert out_cfg.hdu[1].header["TBTPDET"] < out_default.hdu[1].header["TBTPDET"]
+    assert out_cfg.hdu[1].header["TBTPOVER"] > out_default.hdu[1].header["TBTPOVER"]
+    # The overflow is still glare, and the background follows it.
+    bkg = np.median(out_cfg.hdu[1].data["FLUX_BKG"], axis=(1, 2))
+    peak = sky_true > 300.0
+    assert float(np.max(np.abs(bkg[peak] - sky_true[peak]))) < 5.0
+
+    # estimate_background takes the keyword too, and validates it.
+    est_diag = estimate_background(
+        tpf, order=0, halo_aware=False, max_flagged_fraction=0.30,
+        return_diagnostics=True,
+    )[1]
+    assert est_diag.temporal.max_flagged_fraction == 0.30
+    with pytest.raises(ValueError, match="max_flagged_fraction"):
+        BackgroundConfig(max_flagged_fraction=0.0)
+    with pytest.raises(ValueError, match="max_flagged_fraction"):
+        estimate_background(tpf, max_flagged_fraction=1.5)
+
+
+def test_halo_quality_target_warns_that_halophot_21_is_needed() -> None:
+    """The separate HALO_QUALITY column is invisible to older halophot: say so."""
+    tpf = make_synthetic_tpf(n_raw=60, mode="mundey_v2", seed=9).tpf
+    with pytest.warns(UserWarning, match=r"halophot 2\.1 or later"):
+        subtract_background(tpf, temporal_prior=False, flag_target="halo_quality")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        subtract_background(tpf, temporal_prior=False, flag_target="quality")
+        subtract_background(tpf, temporal_prior=False, flag_target="none")
+
+
+def test_straylight_constants_are_exported_and_the_cli_takes_the_options() -> None:
+    import tessbkgd
+    from tessbkgd.cli import build_parser
+
+    assert tessbkgd.HALO_STRAYLIGHT_BIT == HALO_STRAYLIGHT_BIT == 1 << 16
+    assert tessbkgd.DETECTED_STRAYLIGHT_BIT == DETECTED_STRAYLIGHT_BIT == 4096
+    assert {"HALO_STRAYLIGHT_BIT", "DETECTED_STRAYLIGHT_BIT"} <= set(tessbkgd.__all__)
+
+    args = build_parser().parse_args(
+        ["in.fits", "--flag-target", "halo_quality", "--max-flagged-fraction", "0.4"]
+    )
+    assert args.flag_target == "halo_quality" and args.max_flagged_fraction == 0.4
+    defaults = build_parser().parse_args(["in.fits"])
+    assert defaults.flag_target is None and defaults.max_flagged_fraction is None
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["in.fits", "--flag-target", "bogus"])
+
+
+@pytest.mark.filterwarnings("ignore:flag_target=.halo_quality.:UserWarning")
 def test_halo_quality_sidecar_preserves_spoc_quality_untouched() -> None:
     """flag_target='halo_quality' writes bit 65536 to HALO_QUALITY, leaving QUALITY."""
     truth = make_synthetic_tpf(n_raw=200, mode="mundey_v2", seed=3)
@@ -372,7 +536,10 @@ def test_halo_quality_sidecar_preserves_spoc_quality_untouched() -> None:
     hq3 = np.asarray(out3.hdu[1].data["HALO_QUALITY"])
     assert (hq3 & HALO_STRAYLIGHT_BIT).sum() == 0
     assert (hq3[5] & extra_bit) != 0 and (hq3[125] & extra_bit) != 0
-    for stale_key in ("TBTPRIOR", "TBTPDET", "TBTPBAIL", "TBAMP01", "TBELL01"):
+    for stale_key in (
+        "TBTPRIOR", "TBTPDET", "TBTPBAIL", "TBTPRAW", "TBTPMAX", "TBTPOVER",
+        "TBAMP01", "TBELL01",
+    ):
         assert stale_key not in out3.hdu[1].header
 
     # Narrow int16 HALO_QUALITY column is always promoted to 32-bit FITS 'J'.
@@ -490,6 +657,7 @@ def test_find_straylight_episodes_edge_cases() -> None:
     assert det_zod[205:255].all()
 
 
+@pytest.mark.filterwarnings("ignore:flag_target=.halo_quality.:UserWarning")
 def test_skipped_temporal_prior_keeps_header_provenance_synced() -> None:
     """When detections leave < min_cadences, header still records TBTPDET/TBTPBAIL."""
     # 55 usable cadences; injecting a 12-cadence episode leaves < 50 usable cadences.

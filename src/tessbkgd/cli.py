@@ -64,6 +64,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Keep the independent per-cadence fit (no smoothing in time).",
     )
     p.add_argument(
+        "--flag-target", choices=("quality", "halo_quality", "none"), default=None,
+        help="Where to record stray-light episodes found in the data: QUALITY bit "
+        "4096 (default), the separate HALO_QUALITY column (bit 65536; needs "
+        "halophot 2.1 or later to read), or nowhere (header cards only).",
+    )
+    p.add_argument(
+        "--max-flagged-fraction", type=float, default=None,
+        help="Most that the stray-light detector may flag, as a fraction of usable "
+        "cadences (default 0.5). Beyond it only the highest-excess cadences are "
+        "flagged, with a warning; the rest of the detected glare is still kept "
+        "out of the temporal prior.",
+    )
+    p.add_argument(
         "--sky-level", type=float, default=None,
         help="Subtract this constant sky (e/s per pixel) instead of fitting one.",
     )
@@ -93,6 +106,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         temporal_prior=not args.no_temporal_prior,
         sky_level=args.sky_level,
         sky_level_err=args.sky_level_err,
+        flag_target=args.flag_target,
+        max_flagged_fraction=args.max_flagged_fraction,
         return_diagnostics=True,
         verbose=args.verbose,
     )

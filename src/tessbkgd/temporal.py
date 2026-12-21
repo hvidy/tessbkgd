@@ -75,6 +75,10 @@ class TemporalPriorResult:
     n_fit: int = 0
     detected: np.ndarray | None = None  # (T,) flagged by the data, not by QUALITY
     capped: bool = False  # True when flagged fraction hit max_flagged_fraction
+    # (T,) every cadence the detector called glare (outside QUALITY), written or not;
+    # ``detected`` is the part of it within the cap, i.e. the flags that are written.
+    raw_detected: np.ndarray | None = None
+    max_flagged_fraction: float = _MAX_FLAGGED_FRACTION  # the cap that was applied
 
 
 # --------------------------------------------------------------------------
@@ -239,7 +243,8 @@ def find_straylight_episodes(
     *,
     max_flagged_fraction: float = _MAX_FLAGGED_FRACTION,
     return_capped: bool = False,
-) -> np.ndarray | tuple[np.ndarray, bool]:
+    return_raw: bool = False,
+) -> np.ndarray | tuple[np.ndarray, bool] | tuple[np.ndarray, bool, np.ndarray]:
     """Cadences inside scattered-light episodes, found from the coefficients alone.
 
     The quiet sky changes by a small fraction of an e/s per cadence (the scatter of
@@ -258,13 +263,16 @@ def find_straylight_episodes(
     Each flagged stretch is padded by ``_PAD_DAYS`` (at least one cadence).
     ``coeffs`` is ``(T, P)``, ``time`` is increasing and ``usable`` marks the
     cadences that may be examined.  Returns a boolean ``(T,)`` array (or
-    ``(mask, capped)`` when ``return_capped=True``).  When more than
+    ``(mask, capped)`` when ``return_capped=True``, or ``(mask, capped, raw)`` when
+    ``return_raw=True``).  When more than
     ``max_flagged_fraction`` of usable cadences would be flagged, the mask is
     capped to the ``floor(max_flagged_fraction * n_usable)`` highest-excess
     flagged cadences with a ``UserWarning`` instead of silently returning all
     False; it returns all False (still warning and setting ``capped=True``) only
     when the cap is smaller than ``_MIN_JUMPS`` or the level residual has zero
-    robust scatter.
+    robust scatter.  ``raw`` is every cadence detected as glare before the cap: the
+    cap limits how many flags are written, not what counts as glare, so a caller
+    fitting the quiet sky must keep all of ``raw`` out of it.
     """
     if not (math.isfinite(max_flagged_fraction) and 0.0 < max_flagged_fraction <= 1.0):
         raise ValueError(
@@ -274,13 +282,18 @@ def find_straylight_episodes(
     n = coeffs.shape[0]
     out = np.zeros(n, bool)
     idx = np.flatnonzero(usable)
+    def result(mask, flag, raw):
+        if return_raw:
+            return mask, flag, raw
+        return (mask, flag) if return_capped else mask
+
     if idx.size < 20:
-        return (out, False) if return_capped else out
+        return result(out, False, out.copy())
     t, y = time[idx], coeffs[idx]
     dts = np.diff(t)
     dt_med = float(np.median(dts[dts > 0])) if np.any(dts > 0) else 0.0
     if dt_med <= 0.0:
-        return (out, False) if return_capped else out
+        return result(out, False, out.copy())
     merge = max(_MERGE_DAYS, _MERGE_CADENCES * dt_med)
     pad = max(_PAD_DAYS, dt_med)
     ep = np.zeros(idx.size, bool)
@@ -314,6 +327,8 @@ def find_straylight_episodes(
                 continue
             ep |= (t >= t[lo] - pad) & (t <= t[hi] + pad)
 
+    raw = np.zeros(n, bool)
+    raw[idx[ep]] = True
     capped = False
     n_ep = int(np.count_nonzero(ep))
     max_count = int(math.floor(max_flagged_fraction * idx.size))
@@ -345,7 +360,7 @@ def find_straylight_episodes(
                 stacklevel=2,
             )
     out[idx[ep]] = True
-    return (out, capped) if return_capped else out
+    return result(out, capped, raw)
 
 
 def _run_edges(mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -388,7 +403,7 @@ def smooth_coefficients(
     coeffs: np.ndarray, chol: np.ndarray, time: np.ndarray | None, *,
     smear_chol: np.ndarray | None = None, usable: np.ndarray | None = None,
     flagged: np.ndarray | None = None, gate_sigma: float = 5.0,
-    min_cadences: int = 50,
+    min_cadences: int = 50, max_flagged_fraction: float = _MAX_FLAGGED_FRACTION,
 ) -> TemporalPriorResult:
     """Smooth per-cadence coefficients in time (see the module docstring).
 
@@ -396,13 +411,18 @@ def smooth_coefficients(
     finite coefficients); ``flagged`` marks stray-light cadences, which are not
     smoothed and keep their input values.  Stray-light episodes found in the data
     are added to them: ``result.flagged`` is the union and ``result.detected`` the
-    part that only the data revealed.
+    part that only the data revealed and that is within ``max_flagged_fraction``
+    (the flags that get written).  Glare cadences beyond that cap are not flagged
+    but are still glare: they are kept out of the measurements and keep their own
+    estimate, so they cannot leak into the smoother (``result.raw_detected`` has
+    every detected cadence).
     """
     y_in = np.asarray(coeffs, dtype=np.float64)
     n, p = y_in.shape
     flagged = np.zeros(n, bool) if flagged is None else np.asarray(flagged, bool)
     chol_in = np.asarray(chol, dtype=np.float64)
     detected = np.zeros(n, bool)
+    raw_detected = np.zeros(n, bool)
     capped = False
 
     def skip(reason: str, used=None) -> TemporalPriorResult:
@@ -410,7 +430,8 @@ def smooth_coefficients(
         return TemporalPriorResult(
             False, reason, y_in, chol_in, np.full(p, np.nan), np.full(p, np.nan),
             z if used is None else used, z.copy(), flagged, 0, detected,
-            capped=capped,
+            capped=capped, raw_detected=raw_detected,
+            max_flagged_fraction=max_flagged_fraction,
         )
 
     if time is None:
@@ -431,11 +452,13 @@ def smooth_coefficients(
         ok &= np.asarray(usable, bool)
     quality_flagged = flagged
     examine = ok & ~quality_flagged
-    raw_detected, capped = find_straylight_episodes(
-        y_in, t, examine, return_capped=True
+    written, capped, raw_all = find_straylight_episodes(
+        y_in, t, examine, max_flagged_fraction=max_flagged_fraction, return_raw=True
     )
-    detected = raw_detected & ~quality_flagged
-    flagged = quality_flagged | detected
+    detected = written & ~quality_flagged
+    raw_detected = raw_all & ~quality_flagged
+    # Glare beyond the cap is not flagged, but it must not be fitted as quiet sky.
+    flagged = quality_flagged | raw_detected
     meas = ok & ~flagged
     if int(np.count_nonzero(meas)) < min_cadences:
         return skip(f"fewer than {min_cadences} usable cadences", meas)
@@ -499,4 +522,5 @@ def smooth_coefficients(
     return TemporalPriorResult(
         True, "ok", mean, new_chol, sig * scale, ell, obs, gated, flagged,
         int(np.count_nonzero(obs)), detected, capped=capped,
+        raw_detected=raw_detected, max_flagged_fraction=max_flagged_fraction,
     )

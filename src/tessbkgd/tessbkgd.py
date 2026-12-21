@@ -45,6 +45,7 @@ from .solver import (
     solve_chebyshev_background,
 )
 from .temporal import (
+    _MAX_FLAGGED_FRACTION,
     DETECTED_STRAYLIGHT_BIT,
     HALO_STRAYLIGHT_BIT,
     STRAYLIGHT_QUALITY_BITS,
@@ -115,12 +116,24 @@ class BackgroundConfig:
     # "quality" (OR 4096 into QUALITY), "halo_quality" (OR 65536 into HALO_QUALITY
     # without mutating SPOC QUALITY), or "none" (diagnostics & header cards only).
     flag_target: str = "quality"
+    # Most that the stray-light detector may flag, as a fraction of usable cadences.
+    # Beyond it only the highest-excess cadences are flagged (with a warning), but
+    # every detected glare cadence stays out of the temporal prior's quiet-sky fit.
+    max_flagged_fraction: float = _MAX_FLAGGED_FRACTION
 
     def __post_init__(self) -> None:
         if self.flag_target not in _VALID_FLAG_TARGETS:
             raise ValueError(
                 f"flag_target must be one of {_VALID_FLAG_TARGETS!r}, "
                 f"got {self.flag_target!r}."
+            )
+        if not (
+            math.isfinite(self.max_flagged_fraction)
+            and 0.0 < self.max_flagged_fraction <= 1.0
+        ):
+            raise ValueError(
+                f"max_flagged_fraction must be finite and in (0, 1], "
+                f"got {self.max_flagged_fraction!r}."
             )
 
 
@@ -462,6 +475,7 @@ def _resolve_options(
     halo_aware: bool | None = None, eps_sky: float | None = None,
     temporal_prior: bool | None = None, sky_level: float | None = None,
     sky_level_err: float | None = None, flag_target: str | None = None,
+    max_flagged_fraction: float | None = None,
 ) -> BackgroundConfig:
     b = cfg if cfg is not None else BackgroundConfig()
     er = b.exclusion_radius if exclusion_radius is None else exclusion_radius
@@ -482,6 +496,10 @@ def _resolve_options(
         sky_level=b.sky_level if sky_level is None else sky_level,
         sky_level_err=b.sky_level_err if sky_level_err is None else sky_level_err,
         flag_target=b.flag_target if flag_target is None else flag_target,
+        max_flagged_fraction=(
+            b.max_flagged_fraction
+            if max_flagged_fraction is None else max_flagged_fraction
+        ),
     )
 
 
@@ -548,7 +566,7 @@ def _solve_and_diagnose(
         t_arr, usable, flagged = _temporal_inputs(time, quality, gidx, coeffs.shape[0])
         temporal = smooth_coefficients(
             coeffs, bkg_chol, t_arr, smear_chol=smear_chol, usable=usable,
-            flagged=flagged,
+            flagged=flagged, max_flagged_fraction=cfg.max_flagged_fraction,
         )
         if temporal.applied:
             # The smoother's covariance already contains the column-smear
@@ -702,7 +720,7 @@ def estimate_background(
     pixel_quality: np.ndarray | None = None, smear_err: np.ndarray | None = None,
     halo_aware: bool | None = None, eps_sky: float | None = None,
     temporal_prior: bool | None = None, sky_level: float | None = None,
-    sky_level_err: float | None = None,
+    sky_level_err: float | None = None, max_flagged_fraction: float | None = None,
     time: np.ndarray | None = None, quality: np.ndarray | None = None,
     return_diagnostics: bool = False, verbose: bool | None = None,
 ) -> BackgroundEstimate | tuple[BackgroundEstimate, BackgroundDiagnostics]:
@@ -713,6 +731,7 @@ def estimate_background(
         allow_downgrade=allow_downgrade, verbose=verbose,
         halo_aware=halo_aware, eps_sky=eps_sky, temporal_prior=temporal_prior,
         sky_level=sky_level, sky_level_err=sky_level_err,
+        max_flagged_fraction=max_flagged_fraction,
     )
     if isinstance(tpf, np.ndarray | Quantity):
         is_q = isinstance(tpf, Quantity)
@@ -827,6 +846,7 @@ def _write_subtracted_columns_into_hdulist(
 
 _TEMPORAL_HEADER_KEYS = (
     "TBTPRIOR", "TBTPN", "TBTPGATE", "TBTPFLAG", "TBTPDET", "TBTPBAIL", "TBTPNOTE",
+    "TBTPRAW", "TBTPMAX", "TBTPOVER",
 )
 
 
@@ -886,9 +906,6 @@ def _write_tessbkgd_header_cards(
             h["TBTPFLAG"] = (int(t.flagged.sum()), "stray-light cadences kept raw")
             if t.detected is not None:
                 h["TBTPDET"] = (int(t.detected.sum()), det_comment)
-            h["TBTPBAIL"] = (
-                bool(t.capped), "stray-light hit max_flagged_fraction cap"
-            )
             for i in range(len(t.amplitude)):
                 h[f"TBAMP{i + 1:02d}"] = (
                     float(t.amplitude[i]), f"Matern amplitude, coeff {i + 1}"
@@ -900,9 +917,16 @@ def _write_tessbkgd_header_cards(
             h["TBTPNOTE"] = (str(t.reason)[:60], "why the temporal prior was skipped")
             if t.detected is not None:
                 h["TBTPDET"] = (int(t.detected.sum()), det_comment)
-            h["TBTPBAIL"] = (
-                bool(t.capped), "stray-light hit max_flagged_fraction cap"
-            )
+        n_raw = int(t.raw_detected.sum()) if t.raw_detected is not None else 0
+        n_written = int(t.detected.sum()) if t.detected is not None else 0
+        h["TBTPBAIL"] = (bool(t.capped), "stray-light hit max_flagged_fraction cap")
+        h["TBTPRAW"] = (n_raw, "cadences detected as stray light before the cap")
+        h["TBTPMAX"] = (
+            float(t.max_flagged_fraction), "cap on flagged fraction of usable cadences"
+        )
+        h["TBTPOVER"] = (
+            n_raw - n_written, "detected but over the cap: not flagged, not smoothed"
+        )
 
 
 def _flag_straylight_in_quality(
@@ -1002,6 +1026,7 @@ def subtract_background(
     halo_aware: bool | None = None, eps_sky: float | None = None,
     temporal_prior: bool | None = None, sky_level: float | None = None,
     sky_level_err: float | None = None, flag_target: str | None = None,
+    max_flagged_fraction: float | None = None,
     return_diagnostics: bool = False, verbose: bool | None = None,
 ) -> (
     lk.targetpixelfile.TargetPixelFile
@@ -1014,7 +1039,17 @@ def subtract_background(
         allow_downgrade=allow_downgrade, verbose=verbose,
         halo_aware=halo_aware, eps_sky=eps_sky, temporal_prior=temporal_prior,
         sky_level=sky_level, sky_level_err=sky_level_err, flag_target=flag_target,
+        max_flagged_fraction=max_flagged_fraction,
     )
+    if cfg.flag_target == "halo_quality":
+        warnings.warn(
+            "flag_target='halo_quality' writes stray-light flags (bit "
+            f"{HALO_STRAYLIGHT_BIT}) to the separate HALO_QUALITY column, which "
+            "SPOC QUALITY masks do not see; halophot 2.1 or later is needed to "
+            "read it. Use flag_target='quality' for QUALITY bit 4096.",
+            UserWarning,
+            stacklevel=2,
+        )
     sh, _, _, diag = _fit_tpf_background_core(
         tpf, cfg=cfg, mask=mask, catalog_table=catalog_table,
         gaia_sources=gaia_sources, wcs=wcs, obs_time=obs_time,
