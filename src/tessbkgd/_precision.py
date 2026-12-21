@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import os
+import re
 from collections.abc import Callable, Iterator
 from typing import Any, TypeVar
 
@@ -80,3 +82,51 @@ def in_float64(fn: F) -> F:
             )
 
     return wrapped  # type: ignore[return-value]
+
+
+# jaxlib 0.10.x is the newest release that installs on Python 3.11 (0.11 needs 3.12).
+# It can deadlock in the XLA CPU runtime when the intra-op thread pool has 2 or 3
+# threads, which a 2- or 3-core machine gets: the host waits forever in
+# ``jax.device_get`` while a compiled kernel runs (seen on the Python 3.11 CI runner;
+# pool sizes 1, 4, 6 and 8 and JAX 0.12 are fine). Turning off XLA's concurrency-
+# optimized CPU scheduler avoids it. The flag is read when JAX starts its CPU backend,
+# so it only takes effect if it is in ``XLA_FLAGS`` before the first JAX computation
+# in the process; a per-kernel ``compiler_options`` setting does not reach it.
+_CPU_SCHEDULER_FLAG = "xla_cpu_enable_concurrency_optimized_scheduler"
+
+
+def _jax_release(version: str) -> tuple[int, ...]:
+    parts: list[int] = []
+    for piece in version.split(".")[:3]:
+        match = re.match(r"\d+", piece)
+        if match is None:
+            break
+        parts.append(int(match.group()))
+    return tuple(parts)
+
+
+def _xla_flags_with_cpu_scheduler_workaround(
+    xla_flags: str | None, jax_version: str
+) -> str | None:
+    """Return ``XLA_FLAGS`` with the small-pool deadlock workaround added, or ``None``.
+
+    ``None`` means leave the environment alone: JAX is 0.11 or newer, or the caller
+    already set the flag (to either value), which we never override.
+    """
+    if _jax_release(jax_version) >= (0, 11):
+        return None
+    current = xla_flags or ""
+    if _CPU_SCHEDULER_FLAG in current:
+        return None
+    return f"{current} --{_CPU_SCHEDULER_FLAG}=false".strip()
+
+
+def _apply_cpu_scheduler_workaround() -> None:
+    new = _xla_flags_with_cpu_scheduler_workaround(
+        os.environ.get("XLA_FLAGS"), jax.__version__
+    )
+    if new is not None:
+        os.environ["XLA_FLAGS"] = new
+
+
+_apply_cpu_scheduler_workaround()
