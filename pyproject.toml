@@ -70,3 +70,6 @@ select = ["E", "F", "I", "UP", "B"]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
 addopts = "-ra"
+# Dump every Python thread's stack if a single test runs this long (a hung JAX call
+# would otherwise sit silently until CI cancels the job).
+faulthandler_timeout = 300
