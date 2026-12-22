@@ -891,7 +891,7 @@ def _write_tessbkgd_header_cards(
     if diag.strap_fallback:
         h["TBSTRAP"] = (True, "STRAP_COL pixels admitted as sky (too few others)")
     if diag.order_cap_note:
-        h["TBORDCAP"] = (diag.order_cap_note[:60], "order cap applied")
+        h["TBORDCAP"] = diag.order_cap_note[:60]  # no room for a comment
     t = diag.temporal
     if t is not None:
         det_comment = {
@@ -914,7 +914,7 @@ def _write_tessbkgd_header_cards(
                     float(t.timescale[i]), f"Matern timescale, coeff {i + 1}"
                 )
         else:
-            h["TBTPNOTE"] = (str(t.reason)[:60], "why the temporal prior was skipped")
+            h["TBTPNOTE"] = (str(t.reason)[:60], "why the prior was skipped")
             if t.detected is not None:
                 h["TBTPDET"] = (int(t.detected.sum()), det_comment)
         n_raw = int(t.raw_detected.sum()) if t.raw_detected is not None else 0
