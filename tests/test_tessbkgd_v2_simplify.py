@@ -408,3 +408,12 @@ def test_catalog_table_config_raw_array_plotting_and_cli(tmp_path: Path) -> None
     assert cli_png.is_file()
     out_tpf = lk.read(str(out_fits))
     assert out_tpf.hdu[0].header["BKGSUB"] is True
+
+
+def test_cli_missing_input_gives_one_line_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    missing = tmp_path / "nofile.fits"
+    assert cli_main([str(missing)]) == 2
+    err = capsys.readouterr().err
+    assert err == f"tessbkgd: error: input file not found: {missing}\n"
