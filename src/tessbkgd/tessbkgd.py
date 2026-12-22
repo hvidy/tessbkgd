@@ -925,7 +925,7 @@ def _write_tessbkgd_header_cards(
             float(t.max_flagged_fraction), "cap on flagged fraction of usable cadences"
         )
         h["TBTPOVER"] = (
-            n_raw - n_written, "detected but over the cap: not flagged, not smoothed"
+            n_raw - n_written, "detected over the cap: not flagged or smoothed"
         )
 
 
