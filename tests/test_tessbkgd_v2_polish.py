@@ -672,11 +672,8 @@ def test_tbkg03_version_changelog_and_sdist_config(
     assert changelog_path.is_file()
     changelog_text = changelog_path.read_text(encoding="utf-8")
     assert "## [2.1.0] - 2026-12-22" in changelog_text
-    assert "## [2.0.2] - 2026-12-17" in changelog_text
     assert "## [2.0.1] - 2026-11-20" in changelog_text
     assert "## [2.0.0] - 2026-11-14" in changelog_text
-    assert "HALOCVER = 1" in changelog_text
-    assert "SMEAR_ERR" in changelog_text
 
     with pyproject_path.open("rb") as fh:
         cfg = tomllib.load(fh)

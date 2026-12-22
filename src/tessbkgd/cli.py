@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -95,6 +96,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     in_path: Path = args.input
+    if not in_path.is_file():
+        print(f"tessbkgd: error: input file not found: {in_path}", file=sys.stderr)
+        return 2
     default_out = in_path.with_name(f"{in_path.stem}_bkgsub{in_path.suffix}")
     out_path = args.output or default_out
     clean, diag = subtract_background(
