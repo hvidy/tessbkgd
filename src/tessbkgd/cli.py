@@ -66,8 +66,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--flag-target", choices=("quality", "halo_quality", "none"), default=None,
         help="Where to record stray-light episodes found in the data: QUALITY bit "
-        "4096 (default), the separate HALO_QUALITY column (bit 65536; needs "
-        "halophot 2.1 or later to read), or nowhere (header cards only).",
+        "4096 (default; use this for halophot), the separate HALO_QUALITY column "
+        "(bit 65536; halophot does not read it, so the flagged cadences are kept "
+        "unless you mask them), or nowhere (header cards only).",
     )
     p.add_argument(
         "--max-flagged-fraction", type=float, default=None,

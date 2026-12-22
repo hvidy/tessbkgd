@@ -775,4 +775,4 @@ def test_tbkgp1_wide_interior_bleed_gap_curvature_guard() -> None:
     )
     assert abs(center_bias_unguarded) > 10.0
     assert abs(center_bias_guarded) < 2.0
-    assert tessbkgd.__version__ == "2.0.2"
+    assert tessbkgd.__version__ == "2.1.0"

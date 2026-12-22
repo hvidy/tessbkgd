@@ -189,13 +189,13 @@ def _make_2min_earthshine_tpf(
     seed: int = 11,
     episodes: tuple[tuple[int, int, float], ...] = (),
 ):
-    """Build a synthetic TPF with quiet sky 143 +- 0.5 e-/s/px + episodes."""
+    """Build a synthetic TPF with quiet sky 140 +- 0.5 e-/s/px + episodes."""
     truth = make_synthetic_tpf(
         n_raw=n_raw,
         ny=12,
         nx=14,
         mode="mundey_v2",
-        sky_base=143.0,
+        sky_base=140.0,
         sky_grad_x=0.0,
         sky_grad_y=0.0,
         quality_bad_indices=(),
@@ -211,13 +211,13 @@ def _make_2min_earthshine_tpf(
     n_sky = int(truth.sky_pixel_mask.sum())
     span = max(float(t[-1] - t[0]), dt)
     period = min(0.8 * span, 5.0)
-    quiet_sky = 143.0 + 1.5 * np.sin(2.0 * np.pi * (t - t[0]) / period)
+    quiet_sky = 140.0 + 1.5 * np.sin(2.0 * np.pi * (t - t[0]) / period)
     pix_sigma = 0.5 * np.sqrt(n_sky)
     sky_true = quiet_sky.copy()
     for start, stop, peak in episodes:
         m = stop - start
         profile = np.sin(np.linspace(0.0, np.pi, m)) ** 1.2
-        sky_true[start:stop] += (peak - 143.0) * profile
+        sky_true[start:stop] += (peak - 140.0) * profile
     flux = (
         star[None, :, :]
         + sky_true[:, None, None]
@@ -231,35 +231,38 @@ def _make_2min_earthshine_tpf(
     return tpf, sky_true
 
 
-def test_sirius_s87_37pct_earthshine_is_flagged_not_bailed_out() -> None:
-    """Three perigee Earthshine episodes occupying 37.3% must not silently bail out."""
-    # 140 + 133 + 100 = 373 / 1000 cadences (37.3%), peaking at 840, 640, 270 e-/s/px.
-    s87_episodes = (
-        (90, 230, 840.0),
-        (420, 553, 640.0),
-        (770, 870, 270.0),
+def test_heavy_earthshine_is_flagged_not_bailed_out() -> None:
+    """Three perigee Earthshine episodes over more than a third of a sector must not
+    silently bail out."""
+    # 130 + 130 + 100 = 360 / 1000 cadences (36%), peaking at 800, 600, 250 e-/s/px.
+    heavy_episodes = (
+        (90, 220, 800.0),
+        (420, 550, 600.0),
+        (770, 870, 250.0),
     )
     tpf_quiet, _ = _make_2min_earthshine_tpf(n_raw=1000, seed=11, episodes=())
-    tpf_s87, _ = _make_2min_earthshine_tpf(n_raw=1000, seed=11, episodes=s87_episodes)
+    tpf_heavy, _ = _make_2min_earthshine_tpf(
+        n_raw=1000, seed=11, episodes=heavy_episodes
+    )
 
     out_ref, diag_ref = subtract_background(
         tpf_quiet, order=0, halo_aware=False, return_diagnostics=True
     )
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        out_s87, diag_s87 = subtract_background(
-            tpf_s87, order=0, halo_aware=False, return_diagnostics=True
+        out_heavy, diag_heavy = subtract_background(
+            tpf_heavy, order=0, halo_aware=False, return_diagnostics=True
         )
 
     assert out_ref.hdu[1].header["TBTPBAIL"] is False
-    hdr = out_s87.hdu[1].header
+    hdr = out_heavy.hdu[1].header
     assert hdr["TBTPRIOR"] is True
     assert hdr["TBTPDET"] >= 350
     assert hdr["TBTPBAIL"] is False
-    assert diag_s87.temporal is not None and not diag_s87.temporal.capped
+    assert diag_heavy.temporal is not None and not diag_heavy.temporal.capped
     assert diag_ref.temporal is not None
     np.testing.assert_allclose(
-        diag_s87.temporal.amplitude[0], diag_ref.temporal.amplitude[0], rtol=0.35
+        diag_heavy.temporal.amplitude[0], diag_ref.temporal.amplitude[0], rtol=0.35
     )
 
     # Also verify multi-orbit (20 d) smooth domes exercising the sliding 3 d baseline.
@@ -268,10 +271,10 @@ def test_sirius_s87_37pct_earthshine_is_flagged_not_bailed_out() -> None:
     )
     # Four 1.8 d episodes = 360/1000 (36%), smooth slopes below rate threshold.
     mo_episodes = (
-        (60, 150, 840.0),
-        (310, 400, 640.0),
-        (560, 650, 270.0),
-        (810, 900, 420.0),
+        (60, 150, 800.0),
+        (310, 400, 600.0),
+        (560, 650, 250.0),
+        (810, 900, 400.0),
     )
     tpf_mo, sky_mo = _make_2min_earthshine_tpf(
         n_raw=1000, dt=0.02, seed=13, episodes=mo_episodes
@@ -335,14 +338,14 @@ def test_over_50pct_glare_warns_and_caps_instead_of_silent_zero() -> None:
 def _glare_coefficients(
     episodes: tuple[tuple[int, int, float], ...], n: int = 1000, seed: int = 23
 ):
-    """Sky-level coefficient series: quiet 143 +- 0.5 e/s plus smooth glare domes."""
+    """Sky-level coefficient series: quiet 140 +- 0.5 e/s plus smooth glare domes."""
     dt = 1.0 / 720.0
     t = 3660.0 + dt * np.arange(n)
     rng = np.random.default_rng(seed)
-    sky = 143.0 + 1.5 * np.sin(2.0 * np.pi * (t - t[0]) / min(0.8 * (n * dt), 5.0))
+    sky = 140.0 + 1.5 * np.sin(2.0 * np.pi * (t - t[0]) / min(0.8 * (n * dt), 5.0))
     for start, stop, peak in episodes:
         m = stop - start
-        sky[start:stop] += (peak - 143.0) * np.sin(np.linspace(0.0, np.pi, m)) ** 1.2
+        sky[start:stop] += (peak - 140.0) * np.sin(np.linspace(0.0, np.pi, m)) ** 1.2
     y = (sky + rng.normal(0.0, 0.5, size=n))[:, None]
     chol = np.full((n, 1, 1), 0.5)
     return y, chol, t, sky
@@ -459,10 +462,10 @@ def test_max_flagged_fraction_reaches_the_public_entry_points() -> None:
         estimate_background(tpf, max_flagged_fraction=1.5)
 
 
-def test_halo_quality_target_warns_that_halophot_21_is_needed() -> None:
-    """The separate HALO_QUALITY column is invisible to older halophot: say so."""
+def test_halo_quality_target_warns_that_halophot_does_not_read_it() -> None:
+    """halophot does not read the separate HALO_QUALITY column: say so."""
     tpf = make_synthetic_tpf(n_raw=60, mode="mundey_v2", seed=9).tpf
-    with pytest.warns(UserWarning, match=r"halophot 2\.1 or later"):
+    with pytest.warns(UserWarning, match="halophot does not read that column"):
         subtract_background(tpf, temporal_prior=False, flag_target="halo_quality")
     with warnings.catch_warnings():
         warnings.simplefilter("error")

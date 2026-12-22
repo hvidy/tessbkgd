@@ -1120,5 +1120,5 @@ def test_monte_carlo_sandwich_covariance_calibration() -> None:
         np.zeros((64, 3)), chol_hdu, sub_mc.hdu["BKG_BASIS"].data.astype(np.float64)
     )
     np.testing.assert_allclose(be_from_chol, be_out, rtol=1e-5, atol=1e-5)
-    assert tessbkgd.__version__.startswith("2.0")
+    assert tessbkgd.__version__.startswith("2.1")
     assert sub_mc.flux.unit == u.Unit("electron/s")
