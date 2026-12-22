@@ -1044,9 +1044,10 @@ def subtract_background(
     if cfg.flag_target == "halo_quality":
         warnings.warn(
             "flag_target='halo_quality' writes stray-light flags (bit "
-            f"{HALO_STRAYLIGHT_BIT}) to the separate HALO_QUALITY column, which "
-            "SPOC QUALITY masks do not see; halophot 2.1 or later is needed to "
-            "read it. Use flag_target='quality' for QUALITY bit 4096.",
+            f"{HALO_STRAYLIGHT_BIT}) to the separate HALO_QUALITY column. halophot "
+            "does not read that column, and SPOC QUALITY masks do not see it, so "
+            "the flagged cadences are kept unless you mask them yourself. For "
+            "halophot use flag_target='quality' (the default, QUALITY bit 4096).",
             UserWarning,
             stacklevel=2,
         )

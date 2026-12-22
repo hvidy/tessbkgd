@@ -1,6 +1,6 @@
 """Halo-aware sky selection, order cap, sky_level and the temporal prior.
 
-The main scene imitates a bright saturated star (a Pollux-like halo,
+The main scene imitates a bright saturated star (a bright-star halo,
 ``A r**-alpha`` with A = 1.4e5 e/s and alpha = 2.44, on ~140 e/s of sky) in a tall
 25-column cutout: valid columns 7-17, a saturated core with a bleed column, a slow
 sky drift plus a fast exponential ramp at the start of the second orbit, and photon
