@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -50,6 +51,41 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--no-downgrade", action="store_true", help="Disable auto-downgrade."
     )
+    p.add_argument(
+        "--eps-sky", type=float, default=None,
+        help="A pixel is sky only where the fitted star halo is below EPS_SKY x sky "
+        "(default 0.1).",
+    )
+    p.add_argument(
+        "--no-halo-aware", action="store_true",
+        help="Use only the fixed --exclusion-radius around saturated stars.",
+    )
+    p.add_argument(
+        "--no-temporal-prior", action="store_true",
+        help="Keep the independent per-cadence fit (no smoothing in time).",
+    )
+    p.add_argument(
+        "--flag-target", choices=("quality", "halo_quality", "none"), default=None,
+        help="Where to record stray-light episodes found in the data: QUALITY bit "
+        "4096 (default; use this for halophot), the separate HALO_QUALITY column "
+        "(bit 65536; halophot does not read it, so the flagged cadences are kept "
+        "unless you mask them), or nowhere (header cards only).",
+    )
+    p.add_argument(
+        "--max-flagged-fraction", type=float, default=None,
+        help="Most that the stray-light detector may flag, as a fraction of usable "
+        "cadences (default 0.5). Beyond it only the highest-excess cadences are "
+        "flagged, with a warning; the rest of the detected glare is still kept "
+        "out of the temporal prior.",
+    )
+    p.add_argument(
+        "--sky-level", type=float, default=None,
+        help="Subtract this constant sky (e/s per pixel) instead of fitting one.",
+    )
+    p.add_argument(
+        "--sky-level-err", type=float, default=0.0,
+        help="Uncertainty of --sky-level (e/s per pixel, default 0).",
+    )
     p.add_argument("--plot", type=Path, default=None, help="Save 4-panel figure path.")
     p.add_argument("--overwrite", action="store_true", help="Overwrite output FITS.")
     p.add_argument("-v", "--verbose", action="store_true", help="Print fit progress.")
@@ -60,6 +96,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     in_path: Path = args.input
+    if not in_path.is_file():
+        print(f"tessbkgd: error: input file not found: {in_path}", file=sys.stderr)
+        return 2
     default_out = in_path.with_name(f"{in_path.stem}_bkgsub{in_path.suffix}")
     out_path = args.output or default_out
     clean, diag = subtract_background(
@@ -67,6 +106,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         order=args.order,
         exclusion_radius=args.exclusion_radius,
         allow_downgrade=not args.no_downgrade,
+        halo_aware=not args.no_halo_aware,
+        eps_sky=args.eps_sky,
+        temporal_prior=not args.no_temporal_prior,
+        sky_level=args.sky_level,
+        sky_level_err=args.sky_level_err,
+        flag_target=args.flag_target,
+        max_flagged_fraction=args.max_flagged_fraction,
         return_diagnostics=True,
         verbose=args.verbose,
     )

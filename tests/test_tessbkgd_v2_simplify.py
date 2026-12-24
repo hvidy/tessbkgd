@@ -117,6 +117,8 @@ def test_public_all_and_terminology_hygiene() -> None:
         "BackgroundConfig",
         "BackgroundDiagnostics",
         "BackgroundEstimate",
+        "DETECTED_STRAYLIGHT_BIT",
+        "HALO_STRAYLIGHT_BIT",
         "PixelQuality",
         "__version__",
         "bkgd_tpf",
@@ -215,6 +217,7 @@ def test_exclusion_radius_bleed_buffer_fallback_and_target_corr_warning() -> Non
             flux_err=np.full_like(u_algol, 0.3),
             pixel_quality=pq_algol,
             exclusion_radius=10.0,
+            halo_aware=False,  # narrow stamp: the halo covers every pixel
             return_diagnostics=True,
         )
     assert np.isfinite(diag_algol.target_flux_corr)
@@ -405,3 +408,12 @@ def test_catalog_table_config_raw_array_plotting_and_cli(tmp_path: Path) -> None
     assert cli_png.is_file()
     out_tpf = lk.read(str(out_fits))
     assert out_tpf.hdu[0].header["BKGSUB"] is True
+
+
+def test_cli_missing_input_gives_one_line_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    missing = tmp_path / "nofile.fits"
+    assert cli_main([str(missing)]) == 2
+    err = capsys.readouterr().err
+    assert err == f"tessbkgd: error: input file not found: {missing}\n"

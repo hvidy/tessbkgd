@@ -1,71 +1,71 @@
 # tessbkgd
 
 [![Licence](http://img.shields.io/badge/license-GPLv3-blue.svg?style=flat)](http://www.gnu.org/licenses/gpl-3.0.html)
-[![PyPI version](https://badge.fury.io/py/tessbkgd.svg)](https://badge.fury.io/py/tessbkgd)
 
-Spatially and temporally varying sky background estimation for *TESS* Target Pixel Files (TPFs), Full-Frame Image (FFI) cutouts, and raw 3D flux cubes, engineered to interoperate cleanly with `lightkurve`, `mundey`, and `halophot` under the `HALOCVER = 1` FITS contract.
+`tessbkgd` measures the sky behind a bright star in a *TESS* target pixel file and subtracts it. It looks for sky away from the star's **halo**, the wide, faint light that spreads around a bright star, and it follows the sky as it changes with time.
 
-## Features (v2)
+![Four panels from a made-up bright star: the pixels used as sky form a ring well away from the star, the fitted sky is a smooth surface, the leftover in those pixels is close to zero, and the star's light stays flat while the sky level rises.](images/sky.png)
 
-- **Tunable Saturated-Star Exclusion Zones & Dark-Cadence Masking**: Excludes `PixelQuality` flags (`STRAP_COL | SAT_BLEED | SMEAR_UNRESOLVED | SOURCE_MASK`), dead constant-zero edges (without biasing zero-mean or negative sky), and a user-tunable circular `exclusion_radius` (default `15.0` px) around saturated star cores (`>= 7.5e4 e-/s` or `SAT_BLEED`) plus a `±2`-column lateral bleed buffer. Supports optional WCS `(ra, dec, mag)` catalogues (`catalog_table`, with `gaia_sources` alias) with automatic proper-motion propagation, and emits a `UserWarning` whenever fitted background correlates strongly with target aperture flux (`|r| > 0.5`) or fewer than `20` sky pixels survive.
-- **Anisotropic 2D Chebyshev Basis & Per-Axis Curvature Guards**: Supports `order` as an integer (`0..3`), string (`'pedestal'`, `'linear'`, `'quadratic'`, `'cubic'`), or `(order_y, order_x)` pair. When `order=None`, defaults independently per axis (`2 if axis >= 40 else 1`), so tall bright-star strips (e.g. `1287x11`, `135x25`) default to `(2, 1)` (quadratic vertical sky profile, linear horizontal tilt). Wide interior gaps (`> 50%`) and rank guards downgrade per axis and always emit a `UserWarning` when `effective_order != requested_order`.
-- **Median-Seeded `@in_float64` JAX Huber–Tukey IRLS & Exact HC2 Sandwich Covariance**: Seeds IRLS from the spatial median pedestal (immune to high-leverage corner outlier clusters), runs 8 convex Huber steps ($c_H = 1.345$) plus 2 curvature-guarded Tukey biweight steps ($c_B = 4.685$) in bounded-RAM cadence chunks, and computes the exact $P \times P$ HC2 Huber–Street–Carroll–Ruppert matrix sandwich covariance with $(1 - h_{ii})^{-1}$ leverage scaling.
-- **Visual Diagnostics & CLI**: Built-in 4-panel `plot_diagnostics(tpf, result)` (and `diag.plot(tpf)`) plus the `tessbkgd` command-line interface.
+*The figure to check after every run, here for the made-up star in the [tutorial](notebooks/tutorial.ipynb). The orange line is noisier at the end, where the sky changes fast, but by only a few hundred electrons per second out of 2.2 million.*
 
-## Installation
+## Do you need it?
 
-Requires Python `>= 3.11`:
+It is step two of four:
+
+1. [`mundey`](https://github.com/hvidy/mundey) calibrates the pixels.
+2. **`tessbkgd` subtracts the sky.**
+3. [`halophot`](https://github.com/hvidy/halophot) makes the light curve.
+4. [`sippy`](https://github.com/benjaminpope/sippy) (installed as `sippy-astro`) makes the power spectrum.
+
+Use it when the star is so bright that its halo reaches the pixels normally used to measure the sky. **You do not need it for most stars:** the target pixel files on MAST already have the sky subtracted. halophot's page [A very bright TESS star](https://github.com/hvidy/halophot/blob/stable/docs/bright-tess-star.md) goes through all four steps.
+
+## Install
+
+Python 3.11 or later:
 
 ```bash
-pip install -e ".[dev]"
+pip install "tessbkgd @ git+https://github.com/hvidy/tessbkgd.git@v2.1.0"
 ```
 
-## Quick Start
+Do not use `pip install tessbkgd`: PyPI has an old, different version.
+
+## Example
 
 ```python
 import lightkurve as lk
 import tessbkgd
 
-tpf = lk.read("tess...-s_tp.fits")
-
-# Fit and subtract an anisotropic 2D Chebyshev background without mutating tpf:
-clean_tpf, diag = tessbkgd.subtract_background(
-    tpf,
-    order=None,            # auto per axis: (2, 1) on tall strips, (2, 2) on >=40x40
-    exclusion_radius=15.0, # circular exclusion around saturated cores
-    catalog_table=None,    # optional Astropy Table / dict / (N, 3) array (alias: gaia_sources)
-    return_diagnostics=True,
-)
-
-# Inspect 4-panel diagnostics (median image + mask, model, RdBu_r z-score residuals, r):
-fig, axes = diag.plot(tpf, save_path="bkg_diagnostics.png")
-
-# Estimate background on a TPF or a raw 3D NumPy array (n_cad, ny, nx):
-est = tessbkgd.estimate_background(tpf)
-est_raw = tessbkgd.estimate_background(flux_cube_3d, order=(2, 1))
+tpf = lk.read("calibrated_tp.fits")  # your file, from mundey or from MAST
+clean, sky = tessbkgd.subtract_background(tpf, return_diagnostics=True)
+sky.plot(tpf, save_path="sky.png")  # look at this before going on
+clean.to_fits("clean_tp.fits", overwrite=True)  # input for halophot
 ```
 
-### Command-Line Interface
+`clean` is a copy of your file with the sky removed. Some scattered light is always present, and goes out with the sky. Exposures where it changes too fast or rises too high to remove cleanly are marked as bad (`QUALITY` bit 4096), and `halophot` leaves them out.
 
-```bash
-tessbkgd input_tpf.fits -o clean_tpf.fits --order 2,1 --exclusion-radius 15 --plot diag.png --overwrite
-```
+## Tutorial
 
-### Legacy `bkgd_tpf` Shim (Deprecated)
+**[Five steps with a made-up star](notebooks/tutorial.ipynb)**: nothing to download, about a minute to run, and you can compare the result with the right answer.
 
-`tessbkgd.bkgd_tpf` remains available as a deprecated compatibility subclass delegating onto the v2 solver and emitting `DeprecationWarning`:
+## Is the result good?
 
-```python
-tpf.__class__ = tessbkgd.bkgd_tpf
-bkgd, bkgd_mask = tpf.subtract_bkgd(order="linear")
-```
+Open `sky.png` and check all four panels.
 
-## Public API (`tessbkgd.__all__`)
+| Panel | Good | Bad |
+|---|---|---|
+| Top left: the image | Cyan lines surround sky pixels that are clear of the star, its halo and its spilled charge | Cyan pixels on or next to bright light |
+| Top right: the fitted sky | A gentle surface | A sharp peak on the star: halo got into the sky |
+| Bottom left: what is left | The sky pixels mix red and blue, or are pale | Large areas of one strong colour among the sky pixels |
+| Bottom right: sky (blue) and star (orange) over time | The two do not move together | The orange line follows the blue one |
 
-`tessbkgd` exports a concise 9-symbol public namespace:
+Big rises of the blue line near the ends of an orbit are usually scattered light. The marking of bad exposures assumes that most of the sector is quiet.
 
-- `subtract_background`, `estimate_background`, `plot_diagnostics`
-- `BackgroundConfig`, `BackgroundEstimate`, `BackgroundDiagnostics`, `PixelQuality`
-- `bkgd_tpf` (deprecated), `__version__`
+If you got a warning or an error, see [Warnings, options and memory](docs/troubleshooting.md). Stamps that reach less than 30 pixels from the star, such as small TessCut cutouts, are too small for the halo fit and give a warning.
 
-Low-level `HALOCVER = 1` FITS contract helpers (`BkgCovariance`, `read_bkgsub_state`, `read_smear_err`, `read_bkg_covariance`, `write_tessbkgd_provenance`, `pack_bkg_chol`, `unpack_bkg_chol`, `resolve_cache_dir`) and local 64-bit JAX helpers (`in_float64`, `run_in`, `cast_tree`) live in `tessbkgd._contract` and `tessbkgd._precision`.
+## More
+
+- [Warnings, options and memory](docs/troubleshooting.md)
+- [Technical notes](docs/technical-notes.md): the method, all options and the command line
+- [Changelog](CHANGELOG.md)
+
+Using an AI assistant? Point it to [AGENTS.md](AGENTS.md).

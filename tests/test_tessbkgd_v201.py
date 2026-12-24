@@ -185,6 +185,7 @@ def test_tbkg01_single_pixel_per_column_smear_fallback() -> None:
         _make_tpf(u_1a, flux_err=None, smear_err=se_1a),
         order=1,
         mask=mask_1pc,
+        temporal_prior=False,  # per-cadence calibration test
         return_diagnostics=True,
     )
     sub_tiny, diag_tiny = subtract_background(
@@ -774,4 +775,4 @@ def test_tbkgp1_wide_interior_bleed_gap_curvature_guard() -> None:
     )
     assert abs(center_bias_unguarded) > 10.0
     assert abs(center_bias_guarded) < 2.0
-    assert tessbkgd.__version__ == "2.0.1"
+    assert tessbkgd.__version__ == "2.1.0"
