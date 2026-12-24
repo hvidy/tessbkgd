@@ -2,16 +2,22 @@
 
 [![Licence](http://img.shields.io/badge/license-GPLv3-blue.svg?style=flat)](http://www.gnu.org/licenses/gpl-3.0.html)
 
-`tessbkgd` measures the sky behind a bright star in a *TESS* target pixel file and subtracts it. You need it when the star's halo spreads into the pixels normally used to measure the sky.
+`tessbkgd` measures the sky behind a bright star in a *TESS* target pixel file and subtracts it. It looks for sky away from the star's **halo**, the wide, faint light that spreads around a bright star, and it follows the sky as it changes with time.
+
+![Four panels from a made-up bright star: the pixels used as sky form a ring well away from the star, the fitted sky is a smooth surface, the leftover in those pixels is close to zero, and the star's light stays flat while the sky level rises.](images/sky.png)
+
+*The figure to check after every run, here for the made-up star in the [tutorial](notebooks/tutorial.ipynb). The orange line is noisier at the end, where the sky changes fast, but by only a few hundred electrons per second out of 2.2 million.*
+
+## Do you need it?
 
 It is step two of four:
 
 1. [`mundey`](https://github.com/hvidy/mundey) calibrates the pixels.
-2. `tessbkgd` subtracts the sky.
+2. **`tessbkgd` subtracts the sky.**
 3. [`halophot`](https://github.com/hvidy/halophot) makes the light curve.
 4. [`sippy`](https://github.com/benjaminpope/sippy) (installed as `sippy-astro`) makes the power spectrum.
 
-halophot's page [A very bright TESS star](https://github.com/hvidy/halophot/blob/stable/docs/bright-tess-star.md) goes through the chain.
+Use it when the star is so bright that its halo reaches the pixels normally used to measure the sky. **You do not need it for most stars:** the target pixel files on MAST already have the sky subtracted. halophot's page [A very bright TESS star](https://github.com/hvidy/halophot/blob/stable/docs/bright-tess-star.md) goes through all four steps.
 
 ## Install
 
@@ -29,50 +35,37 @@ Do not use `pip install tessbkgd`: PyPI has an old, different version.
 import lightkurve as lk
 import tessbkgd
 
-# iota Draconis, a bright red giant. In the full chain, `calibrated` is the file
-# from mundey. A standard file from MAST also works, so this runs as it is.
-calibrated = lk.search_targetpixelfile(
-    "iot Dra", author="SPOC", exptime=120, sector=15
-).download()
-
-# `clean` is a copy with the sky removed
-clean, sky = tessbkgd.subtract_background(calibrated, return_diagnostics=True)
-
-sky.plot(calibrated, save_path="sky.png")  # check by eye
-if sky.temporal is not None:
-    print(sky.temporal.detected.sum(), "cadences flagged for scattered light")
-clean.to_fits("iot_dra_clean_tp.fits", overwrite=True)  # input for halophot
+tpf = lk.read("calibrated_tp.fits")  # your file, from mundey or from MAST
+clean, sky = tessbkgd.subtract_background(tpf, return_diagnostics=True)
+sky.plot(tpf, save_path="sky.png")  # look at this before going on
+clean.to_fits("clean_tp.fits", overwrite=True)  # input for halophot
 ```
 
-## Check the figure
+`clean` is a copy of your file with the sky removed. Some scattered light is always present, and goes out with the sky. Exposures where it changes too fast or rises too high to remove cleanly are marked as bad (`QUALITY` bit 4096), and `halophot` leaves them out.
 
-- **Top left:** cyan lines surround the sky pixels. They should be clear of the star, its halo and its spilled charge.
-- **Top right:** the fitted sky, a gentle surface. A sharp peak on the star means halo got into the sky.
-- **Bottom left:** what is left after subtraction. The sky pixels should mix red and blue, without large areas of one colour.
-- **Bottom right:** the sky level (blue) and the star's flux (orange). They should not move together. Big rises of the blue line near the ends of an orbit are usually scattered light.
+## Tutorial
 
-Some scattered light is always present, and is subtracted with the sky. Only cadences where it rises too fast or too high to subtract cleanly are flagged (`QUALITY` bit 4096), and `halophot` leaves them out. The flagging assumes a mostly quiet sector.
+**[Five steps with a made-up star](notebooks/tutorial.ipynb)**: nothing to download, about a minute to run, and you can compare the result with the right answer.
 
-## Warnings and errors
+## Is the result good?
 
-- **"Halo-aware sky selection failed (...); using the fixed exclusion_radius=15 px"**: the run carries on, but the halo could not be modelled, so only 15 pixels around the star (and any columns flagged for spilled charge) are left out. "Halo exponent hit the search limit (0.80)" means the best fit was at the slowest fall-off tried. Halo further out may count as sky, which removes some of the star's signal. Check that the cyan pixels lie in dark parts of the stamp and that the blue line does not follow the orange one.
-- **"Fitted background correlates strongly with target aperture flux"**: the sky pixels may contain starlight. Try a larger `exclusion_radius=` and compare.
-- **"order capped" or "order downgraded"**: the sky pixels only support a simpler sky model. This is common for very bright stars.
-- **"falling back to ... outer-edge pixels"**: almost no sky is left. Check the result carefully.
-- **`NoSkyPixelsError`**: the halo fills the stamp, so no sky is left. Use a bigger cutout or pass `sky_level=`. Files from MAST have a fixed size.
+Open `sky.png` and check all four panels.
 
-## Options
+| Panel | Good | Bad |
+|---|---|---|
+| Top left: the image | Cyan lines surround sky pixels that are clear of the star, its halo and its spilled charge | Cyan pixels on or next to bright light |
+| Top right: the fitted sky | A gentle surface | A sharp peak on the star: halo got into the sky |
+| Bottom left: what is left | The sky pixels mix red and blue, or are pale | Large areas of one strong colour among the sky pixels |
+| Bottom right: sky (blue) and star (orange) over time | The two do not move together | The orange line follows the blue one |
 
-- `sky_level=100`: subtract one value you supply (e⁻/s per pixel) at every cadence, instead of fitting.
-- `eps_sky=0.2`: allow sky pixels with more halo, if none are left (default 0.1, a tenth of the sky).
-- `temporal_prior=False`: do not smooth the sky in time.
+Big rises of the blue line near the ends of an orbit are usually scattered light. The marking of bad exposures assumes that most of the sector is quiet.
 
-With `sky_level=` or `temporal_prior=False`, no cadences are flagged.
-
-## Time and memory
-
-Allow memory of about five times the size of the target pixel file. The example's file is 1.3 GB (one sector of 2-minute data, 135 × 25 pixels), and the run takes a few minutes. Running in the same Python session as the calibration needs more, so save the calibrated file and start a fresh session.
+If you got a warning or an error, see [Warnings, options and memory](docs/troubleshooting.md). Stamps that reach less than 30 pixels from the star, such as small TessCut cutouts, are too small for the halo fit and give a warning.
 
 ## More
 
-[Technical notes](docs/technical-notes.md) cover the method, all options and the command line. See also the [changelog](CHANGELOG.md).
+- [Warnings, options and memory](docs/troubleshooting.md)
+- [Technical notes](docs/technical-notes.md): the method, all options and the command line
+- [Changelog](CHANGELOG.md)
+
+Using an AI assistant? Point it to [AGENTS.md](AGENTS.md).

@@ -1,6 +1,6 @@
 # Technical notes
 
-How `tessbkgd` works, and everything it can be told to do. For the normal workflow, see the [README](../README.md).
+How `tessbkgd` works, and everything it can be told to do. For the normal workflow, see the [README](../README.md). For warnings, see [Warnings, options and memory](troubleshooting.md).
 
 `tessbkgd` estimates a sky background that varies in space and time, for *TESS* target pixel files (TPFs), full-frame image (FFI) cutouts and raw 3D flux cubes. It works with `lightkurve`, `mundey` and `halophot` under the `HALOCVER = 1` FITS contract.
 
@@ -21,9 +21,13 @@ If fewer than 50 sky pixels (or 10 per fitted coefficient) remain outside the st
 
 A `UserWarning` is raised when the fitted background correlates strongly with the flux in the target aperture (`|r| > 0.5`), or when fewer than 20 sky pixels survive.
 
+### Dropping pixels that do not look like sky
+
+Of the pixels that survive the exclusions, a rough surface is fitted to a median of the quarter of the exposures with the darkest sky. Pixels more than 5 robust sigma below it or 3 above it are dropped, and so are pixels whose scatter in time is anomalous. So not every pixel outside the circle is used.
+
 ### Halo-aware selection
 
-Around a saturated star, the median image of the stamp is fitted with $m(r) = A r^{-\alpha} + B$, where $B$ is the sky. A pixel may be sky only where $A r^{-\alpha} < \epsilon_\mathrm{sky} B$ (`eps_sky`, default `0.1`). The fixed `exclusion_radius` is therefore a *minimum*, and the halo is not fitted as sky.
+Around a saturated star, the median image of the stamp is fitted with $m(r) = A r^{-\alpha} + B$, where $B$ is the sky. A pixel may be sky only where $A r^{-\alpha} < \epsilon_\mathrm{sky} B$ (`eps_sky`, default `0.1`). The fixed `exclusion_radius` is therefore a *minimum*. Some halo, below that limit, stays in the sky pixels. The fit needs pixels out to at least twice `exclusion_radius` (30 px) from the star.
 
 The fit (`A`, `alpha`, `B`, the sky radius and the range of sky pixels) is recorded in the `PIXELS` header (`TBHALO*`, `TBSKYRAD`, `TBSKYN`, `TBSKYR0/1`). If the fit fails, the fixed radius is used, with a `UserWarning` and `TBHALOFB = True`. `halo_aware=False` restores the fixed radius.
 
