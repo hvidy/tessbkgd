@@ -4,10 +4,10 @@
 
 ## Using it on a star
 
-Install from GitHub, not PyPI (the PyPI `tessbkgd` is old). Python 3.11 or later:
+Python 3.11 or later. On an older Python, pip silently installs an old version from PyPI.
 
 ```bash
-pip install "tessbkgd @ git+https://github.com/hvidy/tessbkgd.git@v2.1.0"
+pip install tessbkgd
 ```
 
 ```python
