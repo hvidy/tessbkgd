@@ -2,6 +2,10 @@
 
 The main changes in each version. The commit history has the details.
 
+## [2.1.1] - 2026-12-24
+
+You can now install it with `pip install tessbkgd`. The code has not changed, so your results will be the same as with 2.1.0.
+
 ## [2.1.0] - 2026-12-22
 
 This version measures the sky better around very bright stars. New since 2.0.1:

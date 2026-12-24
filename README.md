@@ -1,6 +1,6 @@
 # tessbkgd
 
-[![Licence](http://img.shields.io/badge/license-GPLv3-blue.svg?style=flat)](http://www.gnu.org/licenses/gpl-3.0.html)
+[![Licence](https://img.shields.io/badge/license-GPLv3-blue.svg?style=flat)](https://www.gnu.org/licenses/gpl-3.0.html)
 
 `tessbkgd` measures the sky behind a bright star in a *TESS* target pixel file and subtracts it. It looks for sky away from the star's **halo**, the wide, faint light that spreads around a bright star, and it follows the sky as it changes with time.
 
@@ -24,10 +24,10 @@ Use it when the star is so bright that its halo reaches the pixels normally used
 Python 3.11 or later:
 
 ```bash
-pip install "tessbkgd @ git+https://github.com/hvidy/tessbkgd.git@v2.1.0"
+pip install tessbkgd
 ```
 
-Do not use `pip install tessbkgd`: PyPI has an old, different version.
+On an older Python, pip silently installs an old version from PyPI.
 
 ## Example
 
