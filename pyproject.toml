@@ -1,12 +1,12 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling", "hatch-fancy-pypi-readme>=24.1"]
 build-backend = "hatchling.build"
 
 [project]
 name = "tessbkgd"
-version = "2.1.0"
+version = "2.1.1"
 description = "Spatially and temporally varying background estimation for TESS target pixel files."
-readme = "README.md"
+dynamic = ["readme"]
 requires-python = ">=3.11"
 license = { file = "LICENSE" }
 authors = [
@@ -73,3 +73,18 @@ addopts = "-ra"
 # Dump every Python thread's stack if a single test runs this long (a hung JAX call
 # would otherwise sit silently until CI cancels the job).
 faulthandler_timeout = 300
+
+
+# PyPI shows the README on its own page, where relative links do not work. When the
+# package is built, these rules point the pictures and links at this version on GitHub.
+[tool.hatch.metadata.hooks.fancy-pypi-readme]
+content-type = "text/markdown"
+fragments = [{ path = "README.md" }]
+substitutions = [
+    # Pictures
+    { pattern = '(!\[[^\]]*\])\(/?(?!https?:)([^)\s]+)\)', replacement = '\1(https://raw.githubusercontent.com/hvidy/tessbkgd/v$HFPR_VERSION/\2)' },
+    # Links to a heading in the README
+    { pattern = '\]\(#([^)\s]+)\)', replacement = '](https://github.com/hvidy/tessbkgd/blob/v$HFPR_VERSION/README.md#\1)' },
+    # Links to other files
+    { pattern = '\]\(/?(?!https?:)([^)\s]+)\)', replacement = '](https://github.com/hvidy/tessbkgd/blob/v$HFPR_VERSION/\1)' },
+]

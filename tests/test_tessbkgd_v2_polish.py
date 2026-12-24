@@ -662,8 +662,8 @@ def test_tbkg02_tiny_2x2_pure_sky_cutout_downgrades_cleanly() -> None:
 def test_tbkg03_version_changelog_and_sdist_config(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify [TBKG-03] version 2.1.0, CHANGELOG.md, and sdist exclusions."""
-    assert tessbkgd.__version__ == "2.1.0"
+    """Verify [TBKG-03] version 2.1.1, CHANGELOG.md, and sdist exclusions."""
+    assert tessbkgd.__version__ == "2.1.1"
 
     repo_root = Path(__file__).resolve().parents[1]
     pyproject_path = repo_root / "pyproject.toml"
@@ -677,7 +677,7 @@ def test_tbkg03_version_changelog_and_sdist_config(
 
     with pyproject_path.open("rb") as fh:
         cfg = tomllib.load(fh)
-    assert cfg["project"]["version"] == "2.1.0"
+    assert cfg["project"]["version"] == "2.1.1"
     sdist_excl = cfg["tool"]["hatch"]["build"]["targets"]["sdist"]["exclude"]
     for pattern in ("notebooks/*", "*.ipynb", "*.fits"):
         assert pattern in sdist_excl
