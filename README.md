@@ -67,3 +67,5 @@ If you got a warning or an error, see [Warnings, options and memory](docs/troubl
 - [Warnings, options and memory](docs/troubleshooting.md)
 - [Technical notes](docs/technical-notes.md): the method, all options and the command line
 - [Changelog](CHANGELOG.md)
+
+Using an AI assistant? Point it to [AGENTS.md](AGENTS.md).
